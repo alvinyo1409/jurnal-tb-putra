@@ -1,241 +1,364 @@
-import { NextResponse } from "next/server";
-import { createClient } from "@supabase/supabase-js";
-import crypto from "crypto";
+import { NextRequest, NextResponse } from 'next/server'
+import { supabase } from '../../../../lib/supabase'
 
-// Sesuaikan 3 konstanta nama akun di bawah ini persis dengan nama Akun Perkiraan di Accurate Online Anda:
-const AKUN_BEBAN_GAJI = "Beban Gaji, Upah & Honorer, Lembur";
-const AKUN_PIUTANG_KARYAWAN = "Piutang Karyawan";
-const AKUN_HUTANG_GAJI = "Hutang Gaji"; // <-- Ganti jika di Accurate Anda namanya "Utang Gaji" atau "Hutang Biaya"
+// Pastikan 3 nama akun di bawah ini sama persis dengan Daftar Akun di Accurate Online:
+const AKUN_BEBAN_GAJI = 'Beban Gaji, Upah & Honorer, Lembur'
+const AKUN_PIUTANG_KARYAWAN = 'Piutang Karyawan'
+const AKUN_HUTANG_GAJI = 'Hutang Gaji'
 
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-);
-
-function buatHeadersAccurate(accessToken: string, session?: string) {
-  const timestamp = new Date().toISOString();
-  const signatureSecret = process.env.ACCURATE_SIGNATURE_SECRET || "";
-  const signature = crypto
-    .createHmac("sha256", signatureSecret)
-    .update(timestamp)
-    .digest("base64");
-
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${accessToken}`,
-    "X-Api-Timestamp": timestamp,
-    "X-Api-Signature": signature,
-  };
-  if (session) {
-    headers["X-Session-ID"] = session;
-  }
-  return headers;
+interface JournalGajiRequestBody {
+  username: string
+  periode: string // 'YYYY-MM'
+  labelPeriode: string // 'Oktober 2026'
+  totalGapok: number
+  totalPotongan: number
+  totalSisaGaji: number
 }
 
-async function refreshAccessToken(refreshToken: string) {
-  const clientId = process.env.NEXT_PUBLIC_ACCURATE_CLIENT_ID!;
-  const clientSecret = process.env.ACCURATE_CLIENT_SECRET!;
-  const basicAuth = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
+interface AccurateAccount {
+  id: number
+  no: string
+  name: string
+}
 
-  const res = await fetch("https://account.accurate.id/oauth/token", {
-    method: "POST",
+function normalisasiNama(teks: string): string {
+  return teks.trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+async function perbaruiAccessToken(refreshToken: string, username: string) {
+  const clientId = process.env.NEXT_PUBLIC_ACCURATE_CLIENT_ID
+  const clientSecret = process.env.ACCURATE_CLIENT_SECRET
+  const basicAuth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64')
+
+  const res = await fetch('https://account.accurate.id/oauth/token', {
+    method: 'POST',
     headers: {
       Authorization: `Basic ${basicAuth}`,
-      "Content-Type": "application/x-www-form-urlencoded",
+      'Content-Type': 'application/x-www-form-urlencoded',
     },
     body: new URLSearchParams({
-      grant_type: "refresh_token",
+      grant_type: 'refresh_token',
       refresh_token: refreshToken,
     }),
-  });
+  })
 
-  if (!res.ok) return null;
-  return res.json();
-}
-
-async function cariNomorAkun(
-  host: string,
-  headers: Record<string, string>,
-  namaAkun: string
-): Promise<string> {
-  const url = `${host}/accurate/api/glaccount/list.do?sp.pageSize=50&keywords=${encodeURIComponent(
-    namaAkun
-  )}&fields=id,no,name`;
-
-  const res = await fetch(url, { method: "GET", headers });
-  const json = await res.json();
-
-  if (!json.s || !Array.isArray(json.d) || json.d.length === 0) {
+  if (!res.ok) {
     throw new Error(
-      `Akun Perkiraan "${namaAkun}" tidak ditemukan di Accurate Online. Pastikan namanya sama persis.`
-    );
+      `Sesi token Accurate untuk "${username}" telah habis. Silakan klik tombol Accurate Terhubung > Hubungkan Ulang.`
+    )
   }
 
-  const exact = json.d.find(
-    (acc: { name: string; no: string }) =>
-      acc.name.trim().toLowerCase() === namaAkun.trim().toLowerCase()
-  );
-
-  return exact ? exact.no : json.d[0].no;
+  return res.json()
 }
 
-export async function POST(req: Request) {
+async function bukaDatabaseAccurate(
+  accessToken: string,
+  username: string,
+  existingDbId?: string | null
+) {
+  let dbId = existingDbId || null
+
+  if (!dbId) {
+    const listRes = await fetch('https://account.accurate.id/api/db-list.do', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    })
+    const listJson = await listRes.json()
+    if (!listRes.ok || !listJson.s || !Array.isArray(listJson.d) || listJson.d.length === 0) {
+      throw new Error(
+        `Database TB Putra Tunggal tidak ditemukan di akun Accurate milik "${username}".`
+      )
+    }
+    const targetDb =
+      listJson.d.find((db: { id: number; alias?: string }) =>
+        db.alias?.toLowerCase().includes('putra tunggal')
+      ) || listJson.d[0]
+    dbId = String(targetDb.id)
+  }
+
+  const openRes = await fetch(
+    `https://account.accurate.id/api/open-db.do?id=${encodeURIComponent(dbId)}`,
+    { headers: { Authorization: `Bearer ${accessToken}` } }
+  )
+  const openJson = await openRes.json()
+
+  if (!openRes.ok || !openJson.s || !openJson.host || !openJson.session) {
+    throw new Error(`Gagal membuka sesi database Accurate Online untuk user "${username}".`)
+  }
+
+  await supabase
+    .from('accurate_tokens')
+    .update({
+      db_id: dbId,
+      host: openJson.host,
+      session: openJson.session,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('username', username)
+
+  return {
+    dbId,
+    host: openJson.host as string,
+    session: openJson.session as string,
+  }
+}
+
+async function ambilSemuaAkunCOA(
+  host: string,
+  accessToken: string,
+  session: string
+): Promise<{ ok: boolean; accounts: AccurateAccount[] }> {
+  const semuaAkun: AccurateAccount[] = []
+  let totalHalaman = 1
+
+  for (let page = 1; page <= totalHalaman && page <= 15; page++) {
+    const url = `${host}/accurate/api/glaccount/list.do?fields=id,no,name&sp.pageSize=100&sp.page=${page}`
+    const res = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'X-Session-ID': session,
+      },
+    })
+
+    if (!res.ok) {
+      return { ok: false, accounts: [] }
+    }
+
+    const json = await res.json()
+    if (!json.s || !Array.isArray(json.d)) {
+      return { ok: false, accounts: [] }
+    }
+
+    semuaAkun.push(...(json.d as AccurateAccount[]))
+    if (json.sp && typeof json.sp.pageCount === 'number') {
+      totalHalaman = json.sp.pageCount
+    }
+  }
+
+  return { ok: true, accounts: semuaAkun }
+}
+
+export async function POST(request: NextRequest) {
   try {
-    const body = await req.json();
+    const body = (await request.json()) as JournalGajiRequestBody
     const {
-      periode, // 'YYYY-MM'
-      labelPeriode, // 'Oktober 2026'
+      username: rawUsername,
+      periode,
+      labelPeriode,
       totalGapok,
-      totalPotongan, // Uang Makan + Kasbon
-      totalSisaGaji, // Gapok - Potongan
-    } = body;
+      totalPotongan,
+      totalSisaGaji,
+    } = body
+
+    const username = (rawUsername || '').trim().toLowerCase()
+
+    if (!username) {
+      return NextResponse.json(
+        { error: 'Identitas user penginput tidak ditemukan. Silakan login ulang.' },
+        { status: 400 }
+      )
+    }
 
     if (!periode || Number(totalGapok) <= 0) {
       return NextResponse.json(
-        { error: "Total Gapok harus lebih besar dari 0 untuk diposting." },
+        { error: 'Total Gapok harus lebih besar dari 0 untuk diposting.' },
         { status: 400 }
-      );
+      )
     }
 
-    // 1. Ambil Token Accurate dari tabel accurate_tokens
+    // 1. Ambil Token Accurate sesuai username yang sedang login
     const { data: tokenRow, error: tokenErr } = await supabase
-      .from("accurate_tokens")
-      .select("*")
-      .eq("id", 1)
-      .maybeSingle();
+      .from('accurate_tokens')
+      .select('*')
+      .eq('username', username)
+      .maybeSingle()
 
     if (tokenErr || !tokenRow) {
       return NextResponse.json(
-        { error: "Token Accurate belum terhubung. Silakan klik tombol Hubungkan Accurate." },
+        {
+          error: `Akun Accurate untuk user "${username}" belum terhubung. Klik tombol Hubungkan Accurate di pojok kanan atas.`,
+        },
         { status: 401 }
-      );
+      )
     }
 
-    let accessToken: string = tokenRow.access_token;
-    const host: string = tokenRow.host;
-    const session: string | undefined = tokenRow.session || tokenRow.db_session || undefined;
+    let accessToken: string = tokenRow.access_token
+    let host: string | null = tokenRow.host
+    let session: string | null = tokenRow.session
 
-    let headers = buatHeadersAccurate(accessToken, session);
+    // Perbarui access_token otomatis jika sisa waktu kurang dari 5 menit
+    const batasWaktu = tokenRow.expires_at ? new Date(tokenRow.expires_at).getTime() : 0
+    if (batasWaktu - Date.now() < 5 * 60 * 1000 && tokenRow.refresh_token) {
+      const refreshed = await perbaruiAccessToken(tokenRow.refresh_token, username)
+      accessToken = refreshed.access_token
+      const newExpiresAt = new Date(
+        Date.now() + (refreshed.expires_in || 3600) * 1000
+      ).toISOString()
 
-    // Cek validitas token sekaligus cari kode akun Beban Gaji
-    let noAkunBeban = "";
-    try {
-      noAkunBeban = await cariNomorAkun(host, headers, AKUN_BEBAN_GAJI);
-    } catch {
-      if (tokenRow.refresh_token) {
-        const refreshed = await refreshAccessToken(tokenRow.refresh_token);
-        if (refreshed?.access_token) {
-          accessToken = refreshed.access_token;
-          await supabase
-            .from("accurate_tokens")
-            .update({
-              access_token: refreshed.access_token,
-              refresh_token: refreshed.refresh_token || tokenRow.refresh_token,
-            })
-            .eq("id", 1);
-          headers = buatHeadersAccurate(accessToken, session);
-          noAkunBeban = await cariNomorAkun(host, headers, AKUN_BEBAN_GAJI);
-        } else {
-          throw new Error("Sesi Accurate kedaluwarsa. Silakan Hubungkan Ulang Accurate.");
-        }
-      } else {
-        throw new Error(
-          `Gagal mengakses Accurate atau akun "${AKUN_BEBAN_GAJI}" tidak ditemukan.`
-        );
+      await supabase
+        .from('accurate_tokens')
+        .update({
+          access_token: accessToken,
+          refresh_token: refreshed.refresh_token || tokenRow.refresh_token,
+          expires_at: newExpiresAt,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('username', username)
+    }
+
+    if (!host || !session) {
+      const dbInfo = await bukaDatabaseAccurate(accessToken, username, tokenRow.db_id)
+      host = dbInfo.host
+      session = dbInfo.session
+    }
+
+    // 2. Ambil daftar COA (buka ulang sesi DB otomatis jika session lama expired)
+    let coaResult = await ambilSemuaAkunCOA(host, accessToken, session)
+    if (!coaResult.ok) {
+      const dbInfo = await bukaDatabaseAccurate(accessToken, username, tokenRow.db_id)
+      host = dbInfo.host
+      session = dbInfo.session
+      coaResult = await ambilSemuaAkunCOA(host, accessToken, session)
+    }
+
+    if (!coaResult.ok) {
+      return NextResponse.json(
+        { error: 'Gagal membaca Daftar Akun Perkiraan dari Accurate Online.' },
+        { status: 500 }
+      )
+    }
+
+    const akunBeban = coaResult.accounts.find(
+      (acc) => normalisasiNama(acc.name) === normalisasiNama(AKUN_BEBAN_GAJI)
+    )
+    if (!akunBeban) {
+      return NextResponse.json(
+        { error: `Akun Perkiraan "${AKUN_BEBAN_GAJI}" tidak ditemukan di Accurate Online.` },
+        { status: 400 }
+      )
+    }
+
+    let noAkunPiutang = ''
+    if (Number(totalPotongan) > 0) {
+      const akunPiutang = coaResult.accounts.find(
+        (acc) => normalisasiNama(acc.name) === normalisasiNama(AKUN_PIUTANG_KARYAWAN)
+      )
+      if (!akunPiutang) {
+        return NextResponse.json(
+          { error: `Akun Perkiraan "${AKUN_PIUTANG_KARYAWAN}" tidak ditemukan di Accurate Online.` },
+          { status: 400 }
+        )
       }
+      noAkunPiutang = akunPiutang.no
     }
 
-    const noAkunPiutang =
-      Number(totalPotongan) > 0
-        ? await cariNomorAkun(host, headers, AKUN_PIUTANG_KARYAWAN)
-        : "";
-    const noAkunHutangGaji =
-      Number(totalSisaGaji) !== 0
-        ? await cariNomorAkun(host, headers, AKUN_HUTANG_GAJI)
-        : "";
+    let noAkunHutangGaji = ''
+    if (Number(totalSisaGaji) !== 0) {
+      const akunHutang = coaResult.accounts.find(
+        (acc) => normalisasiNama(acc.name) === normalisasiNama(AKUN_HUTANG_GAJI)
+      )
+      if (!akunHutang) {
+        return NextResponse.json(
+          { error: `Akun Perkiraan "${AKUN_HUTANG_GAJI}" tidak ditemukan di Accurate Online.` },
+          { status: 400 }
+        )
+      }
+      noAkunHutangGaji = akunHutang.no
+    }
 
-    // 2. Tentukan tanggal akhir bulan dalam format DD/MM/YYYY sesuai standar Accurate
-    const [yearStr, monthStr] = periode.split("-");
-    const lastDay = new Date(Number(yearStr), Number(monthStr), 0).getDate();
-    const transDate = `${String(lastDay).padStart(2, "0")}/${monthStr}/${yearStr}`;
+    // 3. Tentukan tanggal akhir bulan dalam format DD/MM/YYYY
+    const [yearStr, monthStr] = periode.split('-')
+    const lastDay = new Date(Number(yearStr), Number(monthStr), 0).getDate()
+    const transDate = `${String(lastDay).padStart(2, '0')}/${monthStr}/${yearStr}`
 
-    // 3. Susun baris Jurnal Umum (Debit & Kredit seimbang)
-    const formParams = new URLSearchParams();
-    formParams.append("transDate", transDate);
+    // 4. Susun baris Jurnal Umum (Debit & Kredit seimbang)
+    const formParams = new URLSearchParams()
+    formParams.append('transDate', transDate)
     formParams.append(
-      "description",
+      'description',
       `Jurnal Akrual Gaji & Potongan Karyawan Periode ${labelPeriode}`
-    );
+    )
 
-    let idx = 0;
+    let idx = 0
 
     // Baris 1 (DEBIT): Beban Gaji sebesar Total Gapok Utuh
-    formParams.append(`detailJournalVoucher[${idx}].accountNo`, noAkunBeban);
-    formParams.append(`detailJournalVoucher[${idx}].amount`, String(Number(totalGapok)));
-    formParams.append(`detailJournalVoucher[${idx}].amountType`, "DEBIT");
-    formParams.append(
-      `detailJournalVoucher[${idx}].memo`,
-      `Beban Gaji Utuh ${labelPeriode}`
-    );
-    idx++;
+    formParams.append(`detailJournalVoucher[${idx}].accountNo`, akunBeban.no)
+    formParams.append(`detailJournalVoucher[${idx}].amount`, String(Number(totalGapok)))
+    formParams.append(`detailJournalVoucher[${idx}].amountType`, 'DEBIT')
+    formParams.append(`detailJournalVoucher[${idx}].memo`, `Beban Gaji Utuh ${labelPeriode}`)
+    idx++
 
     // Baris 2 (CREDIT): Potong Piutang Karyawan (Uang Makan + Kasbon)
     if (Number(totalPotongan) > 0) {
-      formParams.append(`detailJournalVoucher[${idx}].accountNo`, noAkunPiutang);
-      formParams.append(`detailJournalVoucher[${idx}].amount`, String(Number(totalPotongan)));
-      formParams.append(`detailJournalVoucher[${idx}].amountType`, "CREDIT");
+      formParams.append(`detailJournalVoucher[${idx}].accountNo`, noAkunPiutang)
+      formParams.append(`detailJournalVoucher[${idx}].amount`, String(Number(totalPotongan)))
+      formParams.append(`detailJournalVoucher[${idx}].amountType`, 'CREDIT')
       formParams.append(
         `detailJournalVoucher[${idx}].memo`,
         `Potongan Uang Makan & Kasbon ${labelPeriode}`
-      );
-      idx++;
+      )
+      idx++
     }
 
-    // Baris 3: Sisa Gaji -> Masuk ke Hutang Gaji (CREDIT jika positif, DEBIT jika minus/lebih ambil)
+    // Baris 3: Sisa Gaji -> Masuk ke Hutang Gaji (CREDIT jika positif, DEBIT jika minus)
     if (Number(totalSisaGaji) > 0) {
-      formParams.append(`detailJournalVoucher[${idx}].accountNo`, noAkunHutangGaji);
-      formParams.append(`detailJournalVoucher[${idx}].amount`, String(Number(totalSisaGaji)));
-      formParams.append(`detailJournalVoucher[${idx}].amountType`, "CREDIT");
+      formParams.append(`detailJournalVoucher[${idx}].accountNo`, noAkunHutangGaji)
+      formParams.append(`detailJournalVoucher[${idx}].amount`, String(Number(totalSisaGaji)))
+      formParams.append(`detailJournalVoucher[${idx}].amountType`, 'CREDIT')
       formParams.append(
         `detailJournalVoucher[${idx}].memo`,
         `Sisa Hutang Gaji Karyawan ${labelPeriode}`
-      );
+      )
     } else if (Number(totalSisaGaji) < 0) {
-      formParams.append(`detailJournalVoucher[${idx}].accountNo`, noAkunHutangGaji);
+      formParams.append(`detailJournalVoucher[${idx}].accountNo`, noAkunHutangGaji)
       formParams.append(
         `detailJournalVoucher[${idx}].amount`,
         String(Math.abs(Number(totalSisaGaji)))
-      );
-      formParams.append(`detailJournalVoucher[${idx}].amountType`, "DEBIT");
+      )
+      formParams.append(`detailJournalVoucher[${idx}].amountType`, 'DEBIT')
       formParams.append(
         `detailJournalVoucher[${idx}].memo`,
         `Kelebihan Pengambilan atas Gaji ${labelPeriode}`
-      );
+      )
     }
 
-    // 4. Kirim ke Accurate endpoint journal-voucher/save.do
+    // 5. Kirim ke Accurate endpoint journal-voucher/save.do
     const saveRes = await fetch(`${host}/accurate/api/journal-voucher/save.do`, {
-      method: "POST",
+      method: 'POST',
       headers: {
-        ...headers,
-        "Content-Type": "application/x-www-form-urlencoded",
+        Authorization: `Bearer ${accessToken}`,
+        'X-Session-ID': session,
+        'Content-Type': 'application/x-www-form-urlencoded',
       },
-      body: formParams.toString(),
-    });
+      body: formParams,
+    })
 
-    const saveJson = await saveRes.json();
-
-    if (!saveJson.s) {
-      const pesanErr = Array.isArray(saveJson.d)
-        ? saveJson.d.join(", ")
-        : JSON.stringify(saveJson.d || "Gagal menyimpan Jurnal Umum di Accurate.");
-      return NextResponse.json({ error: pesanErr }, { status: 400 });
+    const saveText = await saveRes.text()
+    let saveJson: Record<string, any>
+    try {
+      saveJson = JSON.parse(saveText)
+    } catch {
+      return NextResponse.json(
+        {
+          error: `Respons tidak valid dari Accurate (Status ${saveRes.status}). Pastikan izin scope journal_voucher_save sudah diaktifkan lalu klik Hubungkan Ulang.`,
+        },
+        { status: 502 }
+      )
     }
 
-    const noBukti = saveJson?.r?.number || saveJson?.d?.number || null;
-    return NextResponse.json({ success: true, number: noBukti });
+    if (!saveRes.ok || !saveJson.s) {
+      const pesanErr = Array.isArray(saveJson.d)
+        ? saveJson.d.join(', ')
+        : JSON.stringify(saveJson.d || 'Gagal menyimpan Jurnal Umum di Accurate.')
+      return NextResponse.json({ error: pesanErr, detail: saveJson }, { status: 400 })
+    }
+
+    const noBukti =
+      saveJson.d?.number || saveJson.r?.number || saveJson.number || saveJson.d?.no || null
+
+    return NextResponse.json({ success: true, number: noBukti })
   } catch (err: unknown) {
     const message =
-      err instanceof Error ? err.message : "Terjadi kesalahan internal pada server jurnal.";
-    return NextResponse.json({ error: message }, { status: 500 });
+      err instanceof Error ? err.message : 'Terjadi kesalahan internal pada server jurnal.'
+    return NextResponse.json({ error: message }, { status: 500 })
   }
 }

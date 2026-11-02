@@ -7,6 +7,7 @@ interface PaymentItem {
 }
 
 interface PaymentRequestBody {
+  username: string
   tanggal: string
   tipe: string
   sumberDana: string
@@ -35,7 +36,7 @@ function formatTanggalAccurate(isoDate: string): string {
   return `${dd}/${mm}/${yyyy}`
 }
 
-async function perbaruiAccessToken(refreshToken: string) {
+async function perbaruiAccessToken(refreshToken: string, username: string) {
   const clientId = process.env.NEXT_PUBLIC_ACCURATE_CLIENT_ID
   const clientSecret = process.env.ACCURATE_CLIENT_SECRET
   const basicAuth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64')
@@ -53,13 +54,19 @@ async function perbaruiAccessToken(refreshToken: string) {
   })
 
   if (!res.ok) {
-    throw new Error('Sesi token Accurate habis. Silakan klik tombol Accurate Terhubung > Hubungkan Ulang.')
+    throw new Error(
+      `Sesi token Accurate untuk "${username}" telah habis. Silakan klik tombol Accurate Terhubung > Hubungkan Ulang.`
+    )
   }
 
   return res.json()
 }
 
-async function bukaDatabaseAccurate(accessToken: string, existingDbId?: string | null) {
+async function bukaDatabaseAccurate(
+  accessToken: string,
+  username: string,
+  existingDbId?: string | null
+) {
   let dbId = existingDbId || null
 
   if (!dbId) {
@@ -68,9 +75,15 @@ async function bukaDatabaseAccurate(accessToken: string, existingDbId?: string |
     })
     const listJson = await listRes.json()
     if (!listRes.ok || !listJson.s || !Array.isArray(listJson.d) || listJson.d.length === 0) {
-      throw new Error('Database TB Putra Tunggal tidak ditemukan di akun Accurate ini.')
+      throw new Error(
+        `Database TB Putra Tunggal tidak ditemukan di akun Accurate milik "${username}". Pastikan akun Accurate ini sudah diberi akses ke database tersebut.`
+      )
     }
-    dbId = String(listJson.d[0].id)
+    const targetDb =
+      listJson.d.find((db: { id: number; alias?: string }) =>
+        db.alias?.toLowerCase().includes('putra tunggal')
+      ) || listJson.d[0]
+    dbId = String(targetDb.id)
   }
 
   const openRes = await fetch(
@@ -80,7 +93,7 @@ async function bukaDatabaseAccurate(accessToken: string, existingDbId?: string |
   const openJson = await openRes.json()
 
   if (!openRes.ok || !openJson.s || !openJson.host || !openJson.session) {
-    throw new Error('Gagal membuka sesi database Accurate Online.')
+    throw new Error(`Gagal membuka sesi database Accurate Online untuk user "${username}".`)
   }
 
   await supabase
@@ -91,7 +104,7 @@ async function bukaDatabaseAccurate(accessToken: string, existingDbId?: string |
       session: openJson.session,
       updated_at: new Date().toISOString(),
     })
-    .eq('id', 1)
+    .eq('username', username)
 
   return {
     dbId,
@@ -138,7 +151,15 @@ async function ambilSemuaAkunCOA(
 export async function POST(request: NextRequest) {
   try {
     const body = (await request.json()) as PaymentRequestBody
-    const { tanggal, tipe, sumberDana, keteranganUtama, items } = body
+    const { username: rawUsername, tanggal, tipe, sumberDana, keteranganUtama, items } = body
+    const username = (rawUsername || '').trim().toLowerCase()
+
+    if (!username) {
+      return NextResponse.json(
+        { error: 'Identitas user penginput tidak ditemukan. Silakan login ulang.' },
+        { status: 400 }
+      )
+    }
 
     if (!tanggal || !tipe || !sumberDana || !Array.isArray(items) || items.length === 0) {
       return NextResponse.json(
@@ -158,12 +179,14 @@ export async function POST(request: NextRequest) {
     const { data: tokenRow, error: tokenErr } = await supabase
       .from('accurate_tokens')
       .select('*')
-      .eq('id', 1)
+      .eq('username', username)
       .maybeSingle()
 
     if (tokenErr || !tokenRow) {
       return NextResponse.json(
-        { error: 'Accurate belum terhubung. Klik tombol Hubungkan Accurate di pojok kanan atas.' },
+        {
+          error: `Akun Accurate untuk user "${username}" belum terhubung. Klik tombol Hubungkan Accurate di pojok kanan atas menggunakan akun Accurate milik "${username}".`,
+        },
         { status: 401 }
       )
     }
@@ -174,7 +197,7 @@ export async function POST(request: NextRequest) {
 
     const batasWaktu = tokenRow.expires_at ? new Date(tokenRow.expires_at).getTime() : 0
     if (batasWaktu - Date.now() < 5 * 60 * 1000 && tokenRow.refresh_token) {
-      const refreshed = await perbaruiAccessToken(tokenRow.refresh_token)
+      const refreshed = await perbaruiAccessToken(tokenRow.refresh_token, username)
       accessToken = refreshed.access_token
       const newExpiresAt = new Date(
         Date.now() + (refreshed.expires_in || 3600) * 1000
@@ -188,18 +211,18 @@ export async function POST(request: NextRequest) {
           expires_at: newExpiresAt,
           updated_at: new Date().toISOString(),
         })
-        .eq('id', 1)
+        .eq('username', username)
     }
 
     if (!host || !session) {
-      const dbInfo = await bukaDatabaseAccurate(accessToken, tokenRow.db_id)
+      const dbInfo = await bukaDatabaseAccurate(accessToken, username, tokenRow.db_id)
       host = dbInfo.host
       session = dbInfo.session
     }
 
     let coaResult = await ambilSemuaAkunCOA(host, accessToken, session)
     if (!coaResult.ok) {
-      const dbInfo = await bukaDatabaseAccurate(accessToken, tokenRow.db_id)
+      const dbInfo = await bukaDatabaseAccurate(accessToken, username, tokenRow.db_id)
       host = dbInfo.host
       session = dbInfo.session
       coaResult = await ambilSemuaAkunCOA(host, accessToken, session)
@@ -207,7 +230,9 @@ export async function POST(request: NextRequest) {
 
     if (!coaResult.ok) {
       return NextResponse.json(
-        { error: 'Gagal membaca Daftar Akun Perkiraan dari Accurate Online.' },
+        {
+          error: `Gagal membaca Daftar Akun Perkiraan dari Accurate. Pastikan hak akses grup Accurate untuk "${username}" memiliki izin melihat Daftar Akun.`,
+        },
         { status: 500 }
       )
     }
@@ -236,12 +261,10 @@ export async function POST(request: NextRequest) {
     formParams.append('bankNo', akunBank.no)
     formParams.append('transDate', formatTanggalAccurate(tanggal))
 
-    // Catatan Utama di halaman Pembayaran > Info lainnya > Catatan
     if (keteranganUtama && keteranganUtama.trim() !== '') {
       formParams.append('description', keteranganUtama.trim())
     }
 
-    // Rincian baris akun perkiraan (khusus Multi Nominal)
     items.forEach((item, idx) => {
       formParams.append(`detailAccount[${idx}].accountNo`, akunPerkiraan.no)
       formParams.append(`detailAccount[${idx}].amount`, String(item.nominal))
@@ -264,7 +287,16 @@ export async function POST(request: NextRequest) {
       body: formParams,
     })
 
-    const saveJson = await saveRes.json()
+    const saveText = await saveRes.text()
+    let saveJson: Record<string, any>
+    try {
+      saveJson = JSON.parse(saveText)
+    } catch {
+      return NextResponse.json(
+        { error: `Respons tidak valid dari server Accurate (Status ${saveRes.status}).` },
+        { status: 502 }
+      )
+    }
 
     if (!saveRes.ok || !saveJson.s) {
       const pesanError = Array.isArray(saveJson.d)
@@ -273,11 +305,11 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: pesanError, detail: saveJson }, { status: 400 })
     }
 
-    const nomorBuktiAccurate = 
-      saveJson.d?.number || 
-      saveJson.r?.number || 
-      saveJson.number || 
-      saveJson.d?.no || 
+    const nomorBuktiAccurate =
+      saveJson.d?.number ||
+      saveJson.r?.number ||
+      saveJson.number ||
+      saveJson.d?.no ||
       null
 
     return NextResponse.json({

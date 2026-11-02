@@ -97,7 +97,7 @@ export default function Home() {
       Swal.fire({
         icon: "success",
         title: "Accurate Terhubung!",
-        text: "Koneksi & izin modul Pembayaran serta Jurnal Umum siap digunakan.",
+        text: `Akun Accurate berhasil dikaitkan untuk user ${savedUser || "aktif"}.`,
         confirmButtonColor: "#ffcc00",
       });
       window.history.replaceState({}, "", window.location.pathname);
@@ -107,7 +107,7 @@ export default function Home() {
   useEffect(() => {
     if (isLoggedIn && userAktif) {
       ambilDataPegawai();
-      cekStatusAccurate();
+      cekStatusAccurate(userAktif);
       sinkronRoleUser(userAktif);
     }
   }, [isLoggedIn, userAktif]);
@@ -116,7 +116,7 @@ export default function Home() {
     const { data, error } = await supabase
       .from("users")
       .select("role")
-      .eq("username", uname.toLowerCase())
+      .eq("username", uname.trim().toLowerCase())
       .maybeSingle();
 
     if (!error && data) {
@@ -131,20 +131,26 @@ export default function Home() {
     if (!error && data) setDaftarPegawai(data.map((p) => p.nama));
   };
 
-  const cekStatusAccurate = async () => {
+  const cekStatusAccurate = async (uname: string) => {
+    const cleanUser = uname.trim().toLowerCase();
+    if (!cleanUser) {
+      setAccurateConnected(false);
+      return;
+    }
+
     const { data, error } = await supabase
       .from("accurate_tokens")
-      .select("id")
-      .eq("id", 1)
+      .select("username")
+      .eq("username", cleanUser)
       .maybeSingle();
-    if (!error && data) {
-      setAccurateConnected(true);
-    }
+
+    setAccurateConnected(!error && Boolean(data));
   };
 
   const hubungkanAccurate = () => {
     const clientId = process.env.NEXT_PUBLIC_ACCURATE_CLIENT_ID;
     const redirectUri = process.env.NEXT_PUBLIC_ACCURATE_REDIRECT_URI;
+    const cleanUser = userAktif.trim().toLowerCase();
 
     if (!clientId || !redirectUri) {
       Swal.fire(
@@ -155,32 +161,41 @@ export default function Home() {
       return;
     }
 
+    if (!cleanUser) {
+      Swal.fire("Perhatian", "Sesi user tidak terbaca, silakan login ulang.", "warning");
+      return;
+    }
+
     const mulaiOtorisasi = () => {
       sessionStorage.setItem("tb_putra_user", userAktif);
       sessionStorage.setItem("tb_putra_role", userRole);
+      document.cookie = `accurate_oauth_user=${encodeURIComponent(
+        cleanUser
+      )}; path=/; max-age=600; SameSite=Lax`;
+
       const scope =
         "other_payment_save other_payment_view glaccount_view journal_voucher_save";
       const authUrl = `https://account.accurate.id/oauth/authorize?client_id=${clientId}&response_type=code&redirect_uri=${encodeURIComponent(
         redirectUri
-      )}&scope=${encodeURIComponent(scope)}`;
+      )}&scope=${encodeURIComponent(scope)}&state=${encodeURIComponent(cleanUser)}`;
       window.location.href = authUrl;
     };
 
-    if (accurateConnected) {
-      Swal.fire({
-        title: "Accurate Sudah Terhubung",
-        text: "Ingin memperbarui izin scope (termasuk Jurnal Umum Gaji) atau menghubungkan ulang akun Accurate?",
-        icon: "question",
-        showCancelButton: true,
-        confirmButtonText: "Hubungkan Ulang",
-        cancelButtonText: "Batal",
-        confirmButtonColor: "#ffcc00",
-      }).then((res) => {
-        if (res.isConfirmed) mulaiOtorisasi();
-      });
-    } else {
-      mulaiOtorisasi();
-    }
+    Swal.fire({
+      title: accurateConnected
+        ? `Hubungkan Ulang (${userAktif})?`
+        : `Hubungkan Accurate (${userAktif})`,
+      html: `<div style="font-size:0.92rem; text-align:left;">
+        Pastikan di browser ini Anda sedang login ke <b>Accurate Online</b> menggunakan <b>ID Accurate milik ${userAktif}</b> (bukan akun staff lain/owner) agar log audit tercatat sesuai nama Anda.
+      </div>`,
+      icon: "question",
+      showCancelButton: true,
+      confirmButtonText: accurateConnected ? "Hubungkan Ulang" : "Lanjut Hubungkan",
+      cancelButtonText: "Batal",
+      confirmButtonColor: "#ffcc00",
+    }).then((res) => {
+      if (res.isConfirmed) mulaiOtorisasi();
+    });
   };
 
   // ================= FUNGSI KIRIM PEMBAYARAN KE ACCURATE =================
@@ -192,6 +207,7 @@ export default function Home() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        username: userAktif,
         tanggal,
         tipe,
         sumberDana,
@@ -200,7 +216,16 @@ export default function Home() {
       }),
     });
 
-    const resJson = await response.json();
+    const rawText = await response.text();
+    let resJson: any;
+    try {
+      resJson = JSON.parse(rawText);
+    } catch {
+      throw new Error(
+        `Server mengembalikan respons tidak valid (Status ${response.status}). Pastikan deploy Vercel sudah selesai.`
+      );
+    }
+
     if (!response.ok) {
       throw new Error(resJson.error || "Gagal mengirim jurnal ke Accurate Online.");
     }
@@ -219,7 +244,7 @@ export default function Home() {
     const { data, error } = await supabase
       .from("users")
       .select("*")
-      .eq("username", username.toLowerCase())
+      .eq("username", username.trim().toLowerCase())
       .eq("password", password)
       .single();
     setIsLoading(false);
@@ -227,6 +252,7 @@ export default function Home() {
       return Swal.fire({ icon: "error", title: "Gagal", text: "User/Password salah!" });
 
     const roleDb = data.role || "";
+    setAccurateConnected(false);
     setUserAktif(data.username);
     setUserRole(roleDb);
     sessionStorage.setItem("tb_putra_user", data.username);
@@ -246,6 +272,7 @@ export default function Home() {
     sessionStorage.removeItem("tb_putra_role");
     setUserAktif("");
     setUserRole("");
+    setAccurateConnected(false);
     setShowGajiModal(false);
     setActiveView("form");
     setIsLoggedIn(false);
@@ -719,6 +746,7 @@ export default function Home() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
+            username: userAktif,
             periode: gajiPeriode,
             labelPeriode: gajiLabelPeriode,
             totalGapok,
@@ -727,7 +755,16 @@ export default function Home() {
           }),
         });
 
-        const jsonAcc = await resAcc.json();
+        const rawText = await resAcc.text();
+        let jsonAcc: any;
+        try {
+          jsonAcc = JSON.parse(rawText);
+        } catch {
+          throw new Error(
+            `Endpoint /api/accurate/journal-gaji mengembalikan respons tidak valid (Status ${resAcc.status}). Pastikan nama folder sudah huruf kecil semua dan ter-deploy di Vercel.`
+          );
+        }
+
         if (!resAcc.ok) {
           throw new Error(jsonAcc.error || "Gagal membuat Jurnal Umum di Accurate Online.");
         }

@@ -3,10 +3,22 @@ import { supabase } from '../../../../lib/supabase'
 
 export async function GET(request: NextRequest) {
   const code = request.nextUrl.searchParams.get('code')
+  const rawState =
+    request.nextUrl.searchParams.get('state') ||
+    request.cookies.get('accurate_oauth_user')?.value ||
+    ''
+  const username = rawState.trim().toLowerCase()
 
   if (!code) {
     return NextResponse.json(
       { error: 'Kode otorisasi dari Accurate tidak ditemukan.' },
+      { status: 400 }
+    )
+  }
+
+  if (!username) {
+    return NextResponse.json(
+      { error: 'Identitas user aplikasi tidak terbaca saat menghubungkan Accurate. Silakan login ulang di aplikasi lalu klik Hubungkan Accurate.' },
       { status: 400 }
     )
   }
@@ -52,7 +64,7 @@ export async function GET(request: NextRequest) {
       Date.now() + (tokenData.expires_in || 3600) * 1000
     ).toISOString()
 
-    // Otomatis ambil dan buka satu-satunya database (TB Putra Tunggal)
+    // Otomatis cari & buka database TB Putra Tunggal di akun Accurate staff tersebut
     let dbId: string | null = null
     let host: string | null = null
     let session: string | null = null
@@ -63,7 +75,12 @@ export async function GET(request: NextRequest) {
     const dbListJson = await dbListRes.json()
 
     if (dbListRes.ok && dbListJson.s && Array.isArray(dbListJson.d) && dbListJson.d.length > 0) {
-      dbId = String(dbListJson.d[0].id)
+      const targetDb =
+        dbListJson.d.find((db: { id: number; alias?: string }) =>
+          db.alias?.toLowerCase().includes('putra tunggal')
+        ) || dbListJson.d[0]
+
+      dbId = String(targetDb.id)
       const openDbRes = await fetch(
         `https://account.accurate.id/api/open-db.do?id=${encodeURIComponent(dbId)}`,
         { headers: { Authorization: `Bearer ${accessToken}` } }
@@ -77,16 +94,19 @@ export async function GET(request: NextRequest) {
 
     const { error: dbError } = await supabase
       .from('accurate_tokens')
-      .upsert({
-        id: 1,
-        access_token: accessToken,
-        refresh_token: tokenData.refresh_token,
-        expires_at: expiresAt,
-        db_id: dbId,
-        host,
-        session,
-        updated_at: new Date().toISOString(),
-      })
+      .upsert(
+        {
+          username,
+          access_token: accessToken,
+          refresh_token: tokenData.refresh_token,
+          expires_at: expiresAt,
+          db_id: dbId,
+          host,
+          session,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'username' }
+      )
 
     if (dbError) {
       return NextResponse.json(
@@ -95,7 +115,9 @@ export async function GET(request: NextRequest) {
       )
     }
 
-    return NextResponse.redirect(new URL('/?accurate=connected', request.url))
+    const response = NextResponse.redirect(new URL('/?accurate=connected', request.url))
+    response.cookies.delete('accurate_oauth_user')
+    return response
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Unknown error'
     return NextResponse.json(
