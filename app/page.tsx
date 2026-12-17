@@ -18,6 +18,266 @@ const NAMA_BULAN = [
   "Desember",
 ];
 
+interface HutangGajiRow {
+  nama: string;
+  saldoAwal: number;
+  totalGapok: number;
+  uangMakan: number;
+  kasbon: number;
+  ambilGaji: number;
+  sisaHutang: number;
+}
+
+interface GajiBulananDetailRow {
+  periode: string;
+  nama: string;
+  gapok: number;
+  no_bukti?: string | null;
+  input_by?: string | null;
+  updated_at?: string | null;
+}
+
+interface TransaksiDetailRow {
+  tanggal: string;
+  nama: string;
+  tipe: string;
+  nominal: number;
+  sumber_dana?: string | null;
+  keterangan?: string | null;
+  input_by?: string | null;
+  no_bukti?: string | null;
+}
+
+type JenisMutasiHutang = "SALDO_AWAL" | "GAPOK" | "Uang Makan" | "Kasbon" | "Upah";
+
+interface MutasiHutangItem {
+  key: string;
+  sortDate: string;
+  orderRank: number;
+  tanggalLabel: string;
+  periodeKey: string;
+  jenis: JenisMutasiHutang;
+  jenisLabel: string;
+  keterangan: string;
+  sumberDana: string;
+  noBukti: string;
+  inputBy: string;
+  masuk: number;
+  keluar: number;
+  saldoBerjalan: number;
+}
+
+interface RingkasanBulanPegawai {
+  periode: string;
+  labelPeriode: string;
+  gapok: number;
+  uangMakan: number;
+  kasbon: number;
+  ambilGaji: number;
+  mutasiBulan: number;
+  saldoAkhir: number;
+}
+
+const BADGE_JENIS_MUTASI: Record<
+  JenisMutasiHutang,
+  { bg: string; color: string; border: string }
+> = {
+  SALDO_AWAL: { bg: "#fef3c7", color: "#92400e", border: "#fcd34d" },
+  GAPOK: { bg: "#dcfce7", color: "#166534", border: "#86efac" },
+  "Uang Makan": { bg: "#fee2e2", color: "#991b1b", border: "#fca5a5" },
+  Kasbon: { bg: "#ffedd5", color: "#9a3412", border: "#fdba74" },
+  Upah: { bg: "#e0e7ff", color: "#1e40af", border: "#a5b4fc" },
+};
+
+/** Memformat angka rupiah dengan tanda minus/plus yang konsisten di laporan. */
+function formatRupiahSigned(nilai: number, prefixPlus = false): string {
+  if (nilai < 0) return `- ${Math.abs(nilai).toLocaleString("id-ID")}`;
+  if (nilai > 0 && prefixPlus) return `+ ${nilai.toLocaleString("id-ID")}`;
+  return nilai.toLocaleString("id-ID");
+}
+
+/** Mengubah kode periode '0000-00' atau 'YYYY-MM' menjadi label bulan Indonesia. */
+function formatLabelPeriode(periode: string): string {
+  if (periode === "0000-00") return "Saldo Awal";
+  const [yearStr, monthStr] = periode.split("-");
+  const bulanIdx = Number(monthStr) - 1;
+  const namaBulan = NAMA_BULAN[bulanIdx];
+  return namaBulan ? `${namaBulan} ${yearStr}` : periode;
+}
+
+/** Menghasilkan tanggal akhir bulan ('YYYY-MM-DD') dari periode 'YYYY-MM'. */
+function getAkhirBulanIso(periode: string): string {
+  const [yearStr, monthStr] = periode.split("-");
+  const lastDay = new Date(Number(yearStr), Number(monthStr), 0).getDate();
+  return `${yearStr}-${monthStr}-${String(lastDay).padStart(2, "0")}`;
+}
+
+/** Menarik seluruh baris Supabase bertahap agar tidak terpotong batas default 1.000 baris. */
+async function ambilSemuaBaris<T>(
+  ambilHalaman: (
+    from: number,
+    to: number
+  ) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>
+): Promise<{ data: T[]; error: { message: string } | null }> {
+  const pageSize = 1000;
+  let from = 0;
+  const semua: T[] = [];
+
+  while (true) {
+    const { data, error } = await ambilHalaman(from, from + pageSize - 1);
+    if (error) return { data: [], error };
+    const batch = data || [];
+    semua.push(...batch);
+    if (batch.length < pageSize) break;
+    from += pageSize;
+  }
+
+  return { data: semua, error: null };
+}
+
+/** Menyusun daftar mutasi kronologis lengkap dengan saldo berjalan untuk 1 pegawai. */
+function bangunMutasiPegawai(
+  gajiRows: GajiBulananDetailRow[],
+  transRows: TransaksiDetailRow[]
+): MutasiHutangItem[] {
+  const items: Omit<MutasiHutangItem, "saldoBerjalan">[] = [];
+
+  gajiRows.forEach((g, idx) => {
+    const gapokNum = Number(g.gapok) || 0;
+    if (gapokNum === 0) return;
+
+    if (g.periode === "0000-00") {
+      items.push({
+        key: `sa-${idx}`,
+        sortDate: "0000-00-00",
+        orderRank: 0,
+        tanggalLabel: "Saldo Awal",
+        periodeKey: "0000-00",
+        jenis: "SALDO_AWAL",
+        jenisLabel: "Saldo Awal",
+        keterangan: "Saldo awal hutang gaji sebelum sistem digunakan",
+        sumberDana: "-",
+        noBukti: g.no_bukti || "-",
+        inputBy: g.input_by || "-",
+        masuk: gapokNum > 0 ? gapokNum : 0,
+        keluar: gapokNum < 0 ? Math.abs(gapokNum) : 0,
+      });
+      return;
+    }
+
+    const tglAkhirBulan = getAkhirBulanIso(g.periode);
+    const labelBulan = formatLabelPeriode(g.periode);
+    items.push({
+      key: `gapok-${g.periode}-${idx}`,
+      sortDate: tglAkhirBulan,
+      orderRank: 2,
+      tanggalLabel: tglAkhirBulan,
+      periodeKey: g.periode,
+      jenis: "GAPOK",
+      jenisLabel: "Gapok Utuh",
+      keterangan: `Gaji Pokok periode ${labelBulan}`,
+      sumberDana: "Jurnal Gaji",
+      noBukti: g.no_bukti || "-",
+      inputBy: g.input_by || "-",
+      masuk: gapokNum > 0 ? gapokNum : 0,
+      keluar: gapokNum < 0 ? Math.abs(gapokNum) : 0,
+    });
+  });
+
+  transRows.forEach((t, idx) => {
+    const nom = Number(t.nominal) || 0;
+    if (nom === 0) return;
+
+    const jenisValid: JenisMutasiHutang =
+      t.tipe === "Uang Makan" || t.tipe === "Kasbon" || t.tipe === "Upah"
+        ? t.tipe
+        : "Kasbon";
+
+    items.push({
+      key: `tr-${t.tanggal}-${idx}`,
+      sortDate: t.tanggal,
+      // Pada tanggal akhir bulan yang sama, Uang Makan/Kasbon diurutkan sebelum Gapok dan Upah setelahnya.
+      orderRank: jenisValid === "Upah" ? 3 : 1,
+      tanggalLabel: t.tanggal,
+      periodeKey: t.tanggal.slice(0, 7),
+      jenis: jenisValid,
+      jenisLabel: jenisValid === "Upah" ? "Pengambilan Gaji" : jenisValid,
+      keterangan: t.keterangan?.trim() || "-",
+      sumberDana: t.sumber_dana?.trim() || "-",
+      noBukti: t.no_bukti?.trim() || "-",
+      inputBy: t.input_by?.trim() || "-",
+      masuk: 0,
+      keluar: nom,
+    });
+  });
+
+  items.sort((a, b) => a.sortDate.localeCompare(b.sortDate) || a.orderRank - b.orderRank);
+
+  let saldo = 0;
+  return items.map((item) => {
+    saldo += item.masuk - item.keluar;
+    return { ...item, saldoBerjalan: saldo };
+  });
+}
+
+/** Menyusun rekap per bulan (Gapok vs potongan & pengambilan) dengan saldo akhir berjalan. */
+function bangunRingkasanBulanPegawai(
+  gajiRows: GajiBulananDetailRow[],
+  transRows: TransaksiDetailRow[]
+): RingkasanBulanPegawai[] {
+  const periodeSet = new Set<string>();
+  let saldoBerjalan = 0;
+
+  gajiRows.forEach((g) => {
+    if (g.periode === "0000-00") {
+      saldoBerjalan += Number(g.gapok) || 0;
+    } else if (g.periode) {
+      periodeSet.add(g.periode);
+    }
+  });
+
+  transRows.forEach((t) => {
+    if (t.tanggal && t.tanggal.length >= 7) {
+      periodeSet.add(t.tanggal.slice(0, 7));
+    }
+  });
+
+  const periodeUrut = Array.from(periodeSet).sort();
+
+  return periodeUrut.map((periode) => {
+    let gapok = 0;
+    let uangMakan = 0;
+    let kasbon = 0;
+    let ambilGaji = 0;
+
+    gajiRows.forEach((g) => {
+      if (g.periode === periode) gapok += Number(g.gapok) || 0;
+    });
+
+    transRows.forEach((t) => {
+      if (!t.tanggal.startsWith(periode)) return;
+      const nom = Number(t.nominal) || 0;
+      if (t.tipe === "Uang Makan") uangMakan += nom;
+      else if (t.tipe === "Kasbon") kasbon += nom;
+      else if (t.tipe === "Upah") ambilGaji += nom;
+    });
+
+    const mutasiBulan = gapok - (uangMakan + kasbon + ambilGaji);
+    saldoBerjalan += mutasiBulan;
+
+    return {
+      periode,
+      labelPeriode: formatLabelPeriode(periode),
+      gapok,
+      uangMakan,
+      kasbon,
+      ambilGaji,
+      mutasiBulan,
+      saldoAkhir: saldoBerjalan,
+    };
+  });
+}
+
 export default function Home() {
   // ================= STATE LOGIN =================
   const [username, setUsername] = useState("");
@@ -56,7 +316,20 @@ export default function Home() {
   const [reportType, setReportType] = useState("");
   const [reportPeriod, setReportPeriod] = useState("");
   const [reportData, setReportData] = useState<any[]>([]);
-  const [hutangGajiRows, setHutangGajiRows] = useState<any[]>([]);
+  const [hutangGajiRows, setHutangGajiRows] = useState<HutangGajiRow[]>([]);
+  const [hutangGajiPeriode, setHutangGajiPeriode] = useState("");
+  const [hutangGajiBatasTanggal, setHutangGajiBatasTanggal] = useState("");
+
+  // ================= STATE MODAL DETAIL HUTANG GAJI PER PEGAWAI =================
+  const [showDetailHutangModal, setShowDetailHutangModal] = useState(false);
+  const [detailHutangRow, setDetailHutangRow] = useState<HutangGajiRow | null>(null);
+  const [detailMutasiList, setDetailMutasiList] = useState<MutasiHutangItem[]>([]);
+  const [detailRingkasanBulan, setDetailRingkasanBulan] = useState<RingkasanBulanPegawai[]>([]);
+  const [detailGapokAkhirBelumAda, setDetailGapokAkhirBelumAda] = useState(false);
+  const [detailTab, setDetailTab] = useState<"MUTASI" | "BULANAN">("MUTASI");
+  const [detailFilterDari, setDetailFilterDari] = useState("");
+  const [detailFilterKe, setDetailFilterKe] = useState("");
+  const [detailFilterJenis, setDetailFilterJenis] = useState<"SEMUA" | JenisMutasiHutang>("SEMUA");
 
   // ================= STATE FITUR GAJI & UPAH =================
   const [showGajiModal, setShowGajiModal] = useState(false);
@@ -274,6 +547,8 @@ export default function Home() {
     setUserRole("");
     setAccurateConnected(false);
     setShowGajiModal(false);
+    setShowDetailHutangModal(false);
+    setDetailHutangRow(null);
     setActiveView("form");
     setIsLoggedIn(false);
   };
@@ -994,19 +1269,33 @@ export default function Home() {
 
   const tarikDataHutangGaji = async (sampaiPeriode: string) => {
     const [yearStr, monthStr] = sampaiPeriode.split("-");
-    const lastDay = new Date(Number(yearStr), Number(monthStr), 0).getDate();
-    const batasTanggal = `${yearStr}-${monthStr}-${String(lastDay).padStart(2, "0")}`;
+    const batasTanggal = getAkhirBulanIso(sampaiPeriode);
     const labelPeriode = `s/d ${NAMA_BULAN[Number(monthStr) - 1]} ${yearStr}`;
 
     Swal.fire({ title: "Menghitung Saldo Hutang Gaji...", didOpen: () => Swal.showLoading() });
 
     const [resGaji, resTrans] = await Promise.all([
-      supabase.from("gaji_bulanan").select("periode, nama, gapok").lte("periode", sampaiPeriode),
-      supabase
-        .from("transaksi")
-        .select("nama, tipe, nominal")
-        .lte("tanggal", batasTanggal)
-        .in("tipe", ["Uang Makan", "Kasbon", "Upah"]),
+      ambilSemuaBaris<GajiBulananDetailRow>((from, to) =>
+        supabase
+          .from("gaji_bulanan")
+          .select("periode, nama, gapok")
+          .lte("periode", sampaiPeriode)
+          .order("periode", { ascending: true })
+          .order("nama", { ascending: true })
+          .range(from, to)
+      ),
+      ambilSemuaBaris<TransaksiDetailRow>((from, to) =>
+        supabase
+          .from("transaksi")
+          .select("tanggal, nama, tipe, nominal")
+          .lte("tanggal", batasTanggal)
+          .in("tipe", ["Uang Makan", "Kasbon", "Upah"])
+          .order("tanggal", { ascending: true })
+          .order("nama", { ascending: true })
+          .order("tipe", { ascending: true })
+          .order("nominal", { ascending: true })
+          .range(from, to)
+      ),
     ]);
 
     Swal.close();
@@ -1024,23 +1313,12 @@ export default function Home() {
 
     // Gabungkan semua nama pegawai yang terdaftar maupun yang ada di histori
     const semuaNamaSet = new Set<string>(daftarPegawai);
-    (resGaji.data || []).forEach((g: any) => semuaNamaSet.add(g.nama));
-    (resTrans.data || []).forEach((t: any) => semuaNamaSet.add(t.nama));
+    resGaji.data.forEach((g) => semuaNamaSet.add(g.nama));
+    resTrans.data.forEach((t) => semuaNamaSet.add(t.nama));
 
     const semuaNama = Array.from(semuaNamaSet).sort();
 
-    const mapRekap: Record<
-      string,
-      {
-        nama: string;
-        saldoAwal: number;
-        totalGapok: number;
-        uangMakan: number;
-        kasbon: number;
-        ambilGaji: number;
-        sisaHutang: number;
-      }
-    > = {};
+    const mapRekap: Record<string, HutangGajiRow> = {};
 
     semuaNama.forEach((nama) => {
       mapRekap[nama] = {
@@ -1054,7 +1332,7 @@ export default function Home() {
       };
     });
 
-    (resGaji.data || []).forEach((g: any) => {
+    resGaji.data.forEach((g) => {
       if (!mapRekap[g.nama]) return;
       if (g.periode === "0000-00") {
         mapRekap[g.nama].saldoAwal += Number(g.gapok) || 0;
@@ -1063,7 +1341,7 @@ export default function Home() {
       }
     });
 
-    (resTrans.data || []).forEach((t: any) => {
+    resTrans.data.forEach((t) => {
       if (!mapRekap[t.nama]) return;
       const nom = Number(t.nominal) || 0;
       if (t.tipe === "Uang Makan") mapRekap[t.nama].uangMakan += nom;
@@ -1087,10 +1365,80 @@ export default function Home() {
           r.ambilGaji !== 0
       );
 
+    setHutangGajiPeriode(sampaiPeriode);
+    setHutangGajiBatasTanggal(batasTanggal);
     setHutangGajiRows(rowsHasil);
     setReportType("HUTANG_GAJI");
     setReportPeriod(labelPeriode);
     setActiveView("reportResult");
+  };
+
+  /** Membuka modal rincian mutasi & rekap bulanan untuk 1 pegawai saat ikon mata diklik. */
+  const bukaDetailHutangPegawai = async (row: HutangGajiRow) => {
+    if (!hutangGajiPeriode || !hutangGajiBatasTanggal) return;
+
+    Swal.fire({
+      title: `Memuat Rincian ${row.nama}...`,
+      allowOutsideClick: false,
+      didOpen: () => Swal.showLoading(),
+    });
+
+    const [resGaji, resTrans] = await Promise.all([
+      ambilSemuaBaris<GajiBulananDetailRow>((from, to) =>
+        supabase
+          .from("gaji_bulanan")
+          .select("periode, nama, gapok, no_bukti, input_by, updated_at")
+          .eq("nama", row.nama)
+          .lte("periode", hutangGajiPeriode)
+          .order("periode", { ascending: true })
+          .range(from, to)
+      ),
+      ambilSemuaBaris<TransaksiDetailRow>((from, to) =>
+        supabase
+          .from("transaksi")
+          .select("tanggal, nama, tipe, nominal, sumber_dana, keterangan, input_by, no_bukti")
+          .eq("nama", row.nama)
+          .lte("tanggal", hutangGajiBatasTanggal)
+          .in("tipe", ["Uang Makan", "Kasbon", "Upah"])
+          .order("tanggal", { ascending: true })
+          .order("tipe", { ascending: true })
+          .order("nominal", { ascending: true })
+          .range(from, to)
+      ),
+    ]);
+
+    Swal.close();
+
+    if (resGaji.error) {
+      return Swal.fire("Error Memuat Detail Gaji", resGaji.error.message, "error");
+    }
+    if (resTrans.error) {
+      return Swal.fire("Error Memuat Detail Transaksi", resTrans.error.message, "error");
+    }
+
+    const mutasi = bangunMutasiPegawai(resGaji.data, resTrans.data);
+    const ringkasanBulan = bangunRingkasanBulanPegawai(resGaji.data, resTrans.data);
+    const gapokPeriodeTerakhirAda = resGaji.data.some(
+      (g) => g.periode === hutangGajiPeriode && Number(g.gapok) > 0
+    );
+    const adaTransaksiPeriodeTerakhir = resTrans.data.some((t) =>
+      t.tanggal.startsWith(hutangGajiPeriode)
+    );
+
+    setDetailHutangRow(row);
+    setDetailMutasiList(mutasi);
+    setDetailRingkasanBulan(ringkasanBulan);
+    setDetailGapokAkhirBelumAda(!gapokPeriodeTerakhirAda && adaTransaksiPeriodeTerakhir);
+    setDetailTab("MUTASI");
+    setDetailFilterDari("");
+    setDetailFilterKe("");
+    setDetailFilterJenis("SEMUA");
+    setShowDetailHutangModal(true);
+  };
+
+  const tutupDetailHutangModal = () => {
+    setShowDetailHutangModal(false);
+    setDetailHutangRow(null);
   };
 
   // ================= KOMPONEN RENDER PERHITUNGAN GAJI =================
@@ -1801,7 +2149,34 @@ export default function Home() {
                 const isMinus = row.sisaHutang < 0;
                 return (
                   <tr key={row.nama}>
-                    <td style={{ fontWeight: 700, textAlign: "left" }}>{row.nama}</td>
+                    <td style={{ fontWeight: 700, textAlign: "left" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                        <button
+                          type="button"
+                          className="btn-eye-detail"
+                          title={`Lihat rincian detail ${row.nama}`}
+                          aria-label={`Lihat rincian detail ${row.nama}`}
+                          onClick={() => bukaDetailHutangPegawai(row)}
+                        >
+                          <svg
+                            xmlns="http://www.w3.org/2000/svg"
+                            width="16"
+                            height="16"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2.2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
+                            <circle cx="12" cy="12" r="3" />
+                          </svg>
+                        </button>
+                        <span>{row.nama}</span>
+                      </div>
+                    </td>
                     <td>{row.saldoAwal > 0 ? row.saldoAwal.toLocaleString("id-ID") : "-"}</td>
                     <td>{row.totalGapok > 0 ? row.totalGapok.toLocaleString("id-ID") : "-"}</td>
                     <td style={{ color: row.uangMakan > 0 ? "#dc2626" : "inherit" }}>
@@ -1857,6 +2232,663 @@ export default function Home() {
           </table>
         </div>
       </>
+    );
+  };
+
+  /** Merender modal pop-up rincian detail mutasi & ringkasan bulanan untuk 1 pegawai. */
+  const renderModalDetailHutangPegawai = () => {
+    if (!detailHutangRow) return null;
+
+    const filterAktif =
+      detailFilterDari !== "" || detailFilterKe !== "" || detailFilterJenis !== "SEMUA";
+    const tampilkanSaldoBerjalan = detailFilterJenis === "SEMUA";
+
+    const saldoSebelumDari = detailFilterDari
+      ? detailMutasiList
+          .filter((m) => m.sortDate < detailFilterDari)
+          .reduce((acc, m) => acc + (m.masuk - m.keluar), 0)
+      : 0;
+
+    const mutasiTersaring = detailMutasiList.filter((m) => {
+      if (detailFilterDari && m.sortDate < detailFilterDari) return false;
+      if (detailFilterKe && m.sortDate > detailFilterKe) return false;
+      if (detailFilterJenis !== "SEMUA" && m.jenis !== detailFilterJenis) return false;
+      return true;
+    });
+
+    const totalMasukTerfilter = mutasiTersaring.reduce((acc, m) => acc + m.masuk, 0);
+    const totalKeluarTerfilter = mutasiTersaring.reduce((acc, m) => acc + m.keluar, 0);
+    const saldoAkhirTerfilter =
+      (detailFilterDari ? saldoSebelumDari : 0) + totalMasukTerfilter - totalKeluarTerfilter;
+
+    const kartuRingkasan = [
+      {
+        label: "Saldo Awal",
+        value: formatRupiahSigned(detailHutangRow.saldoAwal),
+        color: "#1a1a1a",
+        bg: "#f8f9fa",
+      },
+      {
+        label: "Akumulasi Gapok",
+        value: formatRupiahSigned(detailHutangRow.totalGapok, true),
+        color: "#166534",
+        bg: "#f0fdf4",
+      },
+      {
+        label: "Pot. Uang Makan",
+        value: detailHutangRow.uangMakan > 0 ? `- ${detailHutangRow.uangMakan.toLocaleString("id-ID")}` : "0",
+        color: "#dc2626",
+        bg: "#fef2f2",
+      },
+      {
+        label: "Pot. Kasbon",
+        value: detailHutangRow.kasbon > 0 ? `- ${detailHutangRow.kasbon.toLocaleString("id-ID")}` : "0",
+        color: "#dc2626",
+        bg: "#fef2f2",
+      },
+      {
+        label: "Pengambilan Gaji",
+        value: detailHutangRow.ambilGaji > 0 ? `- ${detailHutangRow.ambilGaji.toLocaleString("id-ID")}` : "0",
+        color: "#dc2626",
+        bg: "#fef2f2",
+      },
+      {
+        label: "Sisa Hutang Gaji",
+        value: formatRupiahSigned(detailHutangRow.sisaHutang),
+        color: detailHutangRow.sisaHutang < 0 ? "#dc2626" : "#111111",
+        bg: "#fce4d6",
+        highlight: true,
+      },
+    ];
+
+    const totalBulanGapok = detailRingkasanBulan.reduce((a, b) => a + b.gapok, 0);
+    const totalBulanUM = detailRingkasanBulan.reduce((a, b) => a + b.uangMakan, 0);
+    const totalBulanKasbon = detailRingkasanBulan.reduce((a, b) => a + b.kasbon, 0);
+    const totalBulanUpah = detailRingkasanBulan.reduce((a, b) => a + b.ambilGaji, 0);
+
+    return (
+      <div
+        style={{
+          position: "fixed",
+          inset: 0,
+          backgroundColor: "rgba(0, 0, 0, 0.6)",
+          display: "flex",
+          justifyContent: "center",
+          alignItems: "center",
+          zIndex: 1050,
+          padding: "16px",
+        }}
+        onClick={tutupDetailHutangModal}
+      >
+        <div
+          style={{
+            backgroundColor: "#ffffff",
+            width: "100%",
+            maxWidth: "1120px",
+            maxHeight: "90vh",
+            display: "flex",
+            flexDirection: "column",
+            borderRadius: "10px",
+            borderTop: "6px solid #ffcc00",
+            padding: "24px 28px",
+            boxShadow: "0 18px 40px rgba(0,0,0,0.3)",
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {/* Header Modal */}
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "flex-start",
+              borderBottom: "2px dashed #e0e0e0",
+              paddingBottom: "12px",
+              marginBottom: "16px",
+              gap: "12px",
+            }}
+          >
+            <div>
+              <h3 style={{ margin: 0, fontSize: "1.3rem", fontWeight: 800, color: "#1a1a1a" }}>
+                Rincian Hutang Gaji — {detailHutangRow.nama}
+              </h3>
+              <div style={{ fontSize: "0.9rem", color: "#555", marginTop: "4px", fontWeight: 600 }}>
+                Akumulasi {reportPeriod}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={tutupDetailHutangModal}
+              aria-label="Tutup rincian"
+              style={{
+                background: "#f1f1f1",
+                border: "1px solid #d1d5db",
+                borderRadius: "6px",
+                width: "34px",
+                height: "34px",
+                fontSize: "1.3rem",
+                cursor: "pointer",
+                color: "#333",
+                lineHeight: 1,
+                flexShrink: 0,
+              }}
+            >
+              ×
+            </button>
+          </div>
+
+          {/* Konten Scrollable */}
+          <div style={{ overflowY: "auto", flex: 1, paddingRight: "4px" }}>
+            {detailGapokAkhirBelumAda && (
+              <div
+                style={{
+                  backgroundColor: "#fffbeb",
+                  border: "1px solid #fcd34d",
+                  color: "#92400e",
+                  padding: "10px 14px",
+                  borderRadius: "6px",
+                  fontSize: "0.86rem",
+                  marginBottom: "14px",
+                  fontWeight: 600,
+                }}
+              >
+                Catatan: Gapok periode {formatLabelPeriode(hutangGajiPeriode)} belum diinput/diposting ke sistem, sehingga transaksi bulan tersebut langsung memotong sisa hutang.
+              </div>
+            )}
+
+            {/* Strip Ringkasan 6 Kartu */}
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
+                gap: "10px",
+                marginBottom: "18px",
+              }}
+            >
+              {kartuRingkasan.map((k) => (
+                <div
+                  key={k.label}
+                  style={{
+                    backgroundColor: k.bg,
+                    border: k.highlight ? "1.5px solid #e09f7d" : "1px solid #e5e7eb",
+                    borderRadius: "8px",
+                    padding: "10px 12px",
+                  }}
+                >
+                  <div style={{ fontSize: "0.78rem", color: "#555", fontWeight: 600 }}>
+                    {k.label}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: "1rem",
+                      fontWeight: 800,
+                      color: k.color,
+                      marginTop: "4px",
+                    }}
+                  >
+                    Rp {k.value}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Tab Navigasi */}
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: "10px",
+                marginBottom: "14px",
+              }}
+            >
+              <div style={{ display: "flex", gap: "8px" }}>
+                <button
+                  type="button"
+                  className={`detail-tab-btn ${detailTab === "MUTASI" ? "active" : ""}`}
+                  onClick={() => setDetailTab("MUTASI")}
+                >
+                  Mutasi Kronologis ({detailMutasiList.length})
+                </button>
+                <button
+                  type="button"
+                  className={`detail-tab-btn ${detailTab === "BULANAN" ? "active" : ""}`}
+                  onClick={() => setDetailTab("BULANAN")}
+                >
+                  Ringkasan per Bulan ({detailRingkasanBulan.length})
+                </button>
+              </div>
+            </div>
+
+            {/* TAB 1: MUTASI KRONOLOGIS */}
+            {detailTab === "MUTASI" && (
+              <>
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: "12px",
+                    alignItems: "flex-end",
+                    backgroundColor: "#f8f9fa",
+                    padding: "12px 14px",
+                    borderRadius: "8px",
+                    border: "1px solid #e5e7eb",
+                    marginBottom: "14px",
+                  }}
+                >
+                  <div>
+                    <label
+                      style={{
+                        display: "block",
+                        fontSize: "0.78rem",
+                        fontWeight: 700,
+                        marginBottom: "4px",
+                        color: "#333",
+                      }}
+                    >
+                      Dari Tanggal
+                    </label>
+                    <input
+                      type="date"
+                      className="form-control"
+                      style={{ padding: "6px 10px", fontSize: "0.88rem" }}
+                      value={detailFilterDari}
+                      onChange={(e) => setDetailFilterDari(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label
+                      style={{
+                        display: "block",
+                        fontSize: "0.78rem",
+                        fontWeight: 700,
+                        marginBottom: "4px",
+                        color: "#333",
+                      }}
+                    >
+                      Ke Tanggal
+                    </label>
+                    <input
+                      type="date"
+                      className="form-control"
+                      style={{ padding: "6px 10px", fontSize: "0.88rem" }}
+                      value={detailFilterKe}
+                      onChange={(e) => setDetailFilterKe(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label
+                      style={{
+                        display: "block",
+                        fontSize: "0.78rem",
+                        fontWeight: 700,
+                        marginBottom: "4px",
+                        color: "#333",
+                      }}
+                    >
+                      Filter Jenis
+                    </label>
+                    <select
+                      className="form-control"
+                      style={{ padding: "6px 10px", fontSize: "0.88rem", minWidth: "170px" }}
+                      value={detailFilterJenis}
+                      onChange={(e) =>
+                        setDetailFilterJenis(e.target.value as "SEMUA" | JenisMutasiHutang)
+                      }
+                    >
+                      <option value="SEMUA">Semua Jenis</option>
+                      <option value="SALDO_AWAL">Saldo Awal</option>
+                      <option value="GAPOK">Gapok Utuh</option>
+                      <option value="Uang Makan">Uang Makan</option>
+                      <option value="Kasbon">Kasbon</option>
+                      <option value="Upah">Pengambilan Gaji</option>
+                    </select>
+                  </div>
+                  {filterAktif && (
+                    <button
+                      type="button"
+                      className="btn-logout"
+                      style={{ padding: "8px 14px", height: "35px" }}
+                      onClick={() => {
+                        setDetailFilterDari("");
+                        setDetailFilterKe("");
+                        setDetailFilterJenis("SEMUA");
+                      }}
+                    >
+                      Reset Filter
+                    </button>
+                  )}
+                </div>
+
+                <div className="report-table-wrapper" style={{ maxHeight: "380px", marginBottom: "8px" }}>
+                  <table className="table-report">
+                    <thead>
+                      <tr>
+                        <th style={{ width: "115px" }}>Tanggal</th>
+                        <th style={{ width: "140px" }}>Jenis</th>
+                        <th style={{ textAlign: "left" }}>Keterangan & Info</th>
+                        <th style={{ width: "130px" }}>No. Bukti</th>
+                        <th>Penambah (+)</th>
+                        <th>Pengurang (-)</th>
+                        {tampilkanSaldoBerjalan && <th>Saldo Berjalan</th>}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {detailFilterDari && tampilkanSaldoBerjalan && (
+                        <tr style={{ backgroundColor: "#fffbeb" }}>
+                          <td style={{ textAlign: "center", fontWeight: 700 }}>
+                            &lt; {detailFilterDari}
+                          </td>
+                          <td style={{ textAlign: "center" }}>
+                            <span
+                              style={{
+                                display: "inline-block",
+                                padding: "2px 8px",
+                                borderRadius: "12px",
+                                fontSize: "0.76rem",
+                                fontWeight: 700,
+                                backgroundColor: "#fef3c7",
+                                color: "#92400e",
+                                border: "1px solid #fcd34d",
+                              }}
+                            >
+                              Saldo Sebelumnya
+                            </span>
+                          </td>
+                          <td style={{ textAlign: "left", fontWeight: 600 }}>
+                            Akumulasi mutasi sebelum tanggal {detailFilterDari}
+                          </td>
+                          <td style={{ textAlign: "center" }}>-</td>
+                          <td>-</td>
+                          <td>-</td>
+                          <td
+                            style={{
+                              fontWeight: 800,
+                              color: saldoSebelumDari < 0 ? "#dc2626" : "#111",
+                            }}
+                          >
+                            {formatRupiahSigned(saldoSebelumDari)}
+                          </td>
+                        </tr>
+                      )}
+
+                      {mutasiTersaring.length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={tampilkanSaldoBerjalan ? 7 : 6}
+                            style={{ textAlign: "center", padding: "24px", color: "#777" }}
+                          >
+                            Tidak ada mutasi yang sesuai dengan filter.
+                          </td>
+                        </tr>
+                      ) : (
+                        mutasiTersaring.map((m) => {
+                          const badge = BADGE_JENIS_MUTASI[m.jenis];
+                          return (
+                            <tr key={m.key}>
+                              <td style={{ textAlign: "center", fontWeight: 600 }}>
+                                {m.tanggalLabel}
+                              </td>
+                              <td style={{ textAlign: "center" }}>
+                                <span
+                                  style={{
+                                    display: "inline-block",
+                                    padding: "3px 9px",
+                                    borderRadius: "12px",
+                                    fontSize: "0.76rem",
+                                    fontWeight: 700,
+                                    backgroundColor: badge.bg,
+                                    color: badge.color,
+                                    border: `1px solid ${badge.border}`,
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {m.jenisLabel}
+                                </span>
+                              </td>
+                              <td style={{ textAlign: "left" }}>
+                                <div style={{ fontWeight: 500, color: "#1a1a1a" }}>
+                                  {m.keterangan}
+                                </div>
+                                <div style={{ fontSize: "0.76rem", color: "#666", marginTop: "2px" }}>
+                                  Sumber: {m.sumberDana} • Input: {m.inputBy}
+                                </div>
+                              </td>
+                              <td
+                                style={{
+                                  textAlign: "center",
+                                  fontSize: "0.83rem",
+                                  fontWeight: 600,
+                                  color: "#333",
+                                }}
+                              >
+                                {m.noBukti}
+                              </td>
+                              <td style={{ color: m.masuk > 0 ? "#166534" : "inherit", fontWeight: 600 }}>
+                                {m.masuk > 0 ? `+ ${m.masuk.toLocaleString("id-ID")}` : "-"}
+                              </td>
+                              <td style={{ color: m.keluar > 0 ? "#dc2626" : "inherit", fontWeight: 600 }}>
+                                {m.keluar > 0 ? `- ${m.keluar.toLocaleString("id-ID")}` : "-"}
+                              </td>
+                              {tampilkanSaldoBerjalan && (
+                                <td
+                                  style={{
+                                    fontWeight: 700,
+                                    backgroundColor: "#fff8f4",
+                                    color: m.saldoBerjalan < 0 ? "#dc2626" : "#111",
+                                  }}
+                                >
+                                  {formatRupiahSigned(m.saldoBerjalan)}
+                                </td>
+                              )}
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                    <tfoot>
+                      <tr>
+                        <td colSpan={4} style={{ textAlign: "left", fontWeight: "bold" }}>
+                          {filterAktif ? "TOTAL HASIL FILTER" : "TOTAL KESELURUHAN"}
+                        </td>
+                        <td style={{ color: "#166534" }}>
+                          {totalMasukTerfilter > 0
+                            ? `+ ${totalMasukTerfilter.toLocaleString("id-ID")}`
+                            : "-"}
+                        </td>
+                        <td style={{ color: "#dc2626" }}>
+                          {totalKeluarTerfilter > 0
+                            ? `- ${totalKeluarTerfilter.toLocaleString("id-ID")}`
+                            : "-"}
+                        </td>
+                        {tampilkanSaldoBerjalan && (
+                          <td
+                            style={{
+                              fontWeight: 800,
+                              color: saldoAkhirTerfilter < 0 ? "#dc2626" : "#b38600",
+                            }}
+                          >
+                            {formatRupiahSigned(saldoAkhirTerfilter)}
+                          </td>
+                        )}
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              </>
+            )}
+
+            {/* TAB 2: RINGKASAN PER BULAN */}
+            {detailTab === "BULANAN" && (
+              <div className="report-table-wrapper" style={{ maxHeight: "420px", marginBottom: "8px" }}>
+                <table className="table-report">
+                  <thead>
+                    <tr>
+                      <th style={{ textAlign: "left" }}>Periode Bulan</th>
+                      <th>Gapok</th>
+                      <th>Pot. Uang Makan</th>
+                      <th>Pot. Kasbon</th>
+                      <th>Pengambilan Gaji</th>
+                      <th>Mutasi Bulan Ini</th>
+                      <th>Saldo Akhir s/d Bulan</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {detailHutangRow.saldoAwal !== 0 && (
+                      <tr style={{ backgroundColor: "#fffbeb" }}>
+                        <td style={{ fontWeight: 700, textAlign: "left" }}>
+                          Saldo Awal (Sebelum Sistem)
+                        </td>
+                        <td>-</td>
+                        <td>-</td>
+                        <td>-</td>
+                        <td>-</td>
+                        <td
+                          style={{
+                            fontWeight: 700,
+                            color: detailHutangRow.saldoAwal < 0 ? "#dc2626" : "#166534",
+                          }}
+                        >
+                          {formatRupiahSigned(detailHutangRow.saldoAwal, true)}
+                        </td>
+                        <td
+                          style={{
+                            fontWeight: 800,
+                            backgroundColor: "#fce4d6",
+                            color: detailHutangRow.saldoAwal < 0 ? "#dc2626" : "#111",
+                          }}
+                        >
+                          {formatRupiahSigned(detailHutangRow.saldoAwal)}
+                        </td>
+                      </tr>
+                    )}
+
+                    {detailRingkasanBulan.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} style={{ textAlign: "center", padding: "24px", color: "#777" }}>
+                          Belum ada data per bulan untuk pegawai ini.
+                        </td>
+                      </tr>
+                    ) : (
+                      detailRingkasanBulan.map((b) => {
+                        const adaPotonganTanpaGapok =
+                          b.gapok === 0 &&
+                          (b.uangMakan > 0 || b.kasbon > 0 || b.ambilGaji > 0);
+                        return (
+                          <tr key={b.periode}>
+                            <td style={{ fontWeight: 700, textAlign: "left" }}>{b.labelPeriode}</td>
+                            <td style={{ color: b.gapok > 0 ? "#166534" : "#888" }}>
+                              {b.gapok > 0 ? (
+                                `+ ${b.gapok.toLocaleString("id-ID")}`
+                              ) : adaPotonganTanpaGapok ? (
+                                <span style={{ fontSize: "0.78rem", color: "#b45309", fontWeight: 600 }}>
+                                  Belum diinput
+                                </span>
+                              ) : (
+                                "-"
+                              )}
+                            </td>
+                            <td style={{ color: b.uangMakan > 0 ? "#dc2626" : "inherit" }}>
+                              {b.uangMakan > 0 ? `- ${b.uangMakan.toLocaleString("id-ID")}` : "-"}
+                            </td>
+                            <td style={{ color: b.kasbon > 0 ? "#dc2626" : "inherit" }}>
+                              {b.kasbon > 0 ? `- ${b.kasbon.toLocaleString("id-ID")}` : "-"}
+                            </td>
+                            <td style={{ color: b.ambilGaji > 0 ? "#dc2626" : "inherit" }}>
+                              {b.ambilGaji > 0 ? `- ${b.ambilGaji.toLocaleString("id-ID")}` : "-"}
+                            </td>
+                            <td
+                              style={{
+                                fontWeight: 700,
+                                color: b.mutasiBulan < 0 ? "#dc2626" : "#166534",
+                              }}
+                            >
+                              {formatRupiahSigned(b.mutasiBulan, true)}
+                            </td>
+                            <td
+                              style={{
+                                fontWeight: 800,
+                                backgroundColor: "#fce4d6",
+                                color: b.saldoAkhir < 0 ? "#dc2626" : "#111",
+                              }}
+                            >
+                              {formatRupiahSigned(b.saldoAkhir)}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                  <tfoot>
+                    <tr>
+                      <td style={{ textAlign: "left", fontWeight: "bold" }}>TOTAL KESELURUHAN</td>
+                      <td style={{ color: "#166534" }}>
+                        {totalBulanGapok > 0
+                          ? `+ ${totalBulanGapok.toLocaleString("id-ID")}`
+                          : "-"}
+                      </td>
+                      <td style={{ color: "#dc2626" }}>
+                        {totalBulanUM > 0 ? `- ${totalBulanUM.toLocaleString("id-ID")}` : "-"}
+                      </td>
+                      <td style={{ color: "#dc2626" }}>
+                        {totalBulanKasbon > 0
+                          ? `- ${totalBulanKasbon.toLocaleString("id-ID")}`
+                          : "-"}
+                      </td>
+                      <td style={{ color: "#dc2626" }}>
+                        {totalBulanUpah > 0
+                          ? `- ${totalBulanUpah.toLocaleString("id-ID")}`
+                          : "-"}
+                      </td>
+                      <td
+                        style={{
+                          color:
+                            detailHutangRow.sisaHutang - detailHutangRow.saldoAwal < 0
+                              ? "#dc2626"
+                              : "#166534",
+                        }}
+                      >
+                        {formatRupiahSigned(
+                          detailHutangRow.sisaHutang - detailHutangRow.saldoAwal,
+                          true
+                        )}
+                      </td>
+                      <td
+                        style={{
+                          fontWeight: 800,
+                          color: detailHutangRow.sisaHutang < 0 ? "#dc2626" : "#b38600",
+                        }}
+                      >
+                        {formatRupiahSigned(detailHutangRow.sisaHutang)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Footer Modal */}
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "flex-end",
+              marginTop: "16px",
+              paddingTop: "12px",
+              borderTop: "1px solid #e5e7eb",
+            }}
+          >
+            <button
+              type="button"
+              className="btn btn-outline"
+              style={{ padding: "8px 24px", fontSize: "0.9rem" }}
+              onClick={tutupDetailHutangModal}
+            >
+              Tutup
+            </button>
+          </div>
+        </div>
+      </div>
     );
   };
 
@@ -2517,6 +3549,9 @@ export default function Home() {
             : renderTabelHutangGaji()}
         </div>
       )}
+
+      {/* ---------------- MODAL DETAIL HUTANG GAJI PER PEGAWAI (IKON MATA) ---------------- */}
+      {showDetailHutangModal && detailHutangRow && renderModalDetailHutangPegawai()}
     </>
   );
 }
