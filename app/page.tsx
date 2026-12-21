@@ -1,7 +1,8 @@
 "use client";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import Swal from "sweetalert2";
 import { supabase } from "@/lib/supabase";
+import { cariPegawaiMirip } from "@/lib/employee-search";
 import {
   isSebelumAccurateGaji,
   isSebelumAccurateTransaksi,
@@ -305,6 +306,8 @@ export default function Home() {
   const [daftarPegawai, setDaftarPegawai] = useState<string[]>([]);
   const [pegawaiTerpilih, setPegawaiTerpilih] = useState<string[]>([]);
   const [showDropdown, setShowDropdown] = useState(false);
+  const [cariPegawai, setCariPegawai] = useState("");
+  const pegawaiInputRef = useRef<HTMLInputElement | null>(null);
   const [tipe, setTipe] = useState("");
   const [nominal, setNominal] = useState("");
   const [sumberDana, setSumberDana] = useState("");
@@ -340,6 +343,8 @@ export default function Home() {
   const [gajiPeriode, setGajiPeriode] = useState(""); // Format YYYY-MM
   const [gajiPegawaiModal, setGajiPegawaiModal] = useState<string[]>([]);
   const [showGajiDropdown, setShowGajiDropdown] = useState(false);
+  const [cariPegawaiGaji, setCariPegawaiGaji] = useState("");
+  const gajiPegawaiInputRef = useRef<HTMLInputElement | null>(null);
 
   const [gajiPegawaiAktif, setGajiPegawaiAktif] = useState<string[]>([]);
   const [gajiLabelPeriode, setGajiLabelPeriode] = useState("");
@@ -350,6 +355,18 @@ export default function Home() {
   const [gajiSudahAdaBukti, setGajiSudahAdaBukti] = useState<string | null>(null);
 
   const isMultiPegawai = pegawaiTerpilih.length > 1;
+  const hasilCariPegawai = cariPegawaiMirip(daftarPegawai, cariPegawai);
+  const hasilCariPegawaiGaji = cariPegawaiMirip(daftarPegawai, cariPegawaiGaji);
+
+  const tutupDropdownPegawai = () => {
+    setShowDropdown(false);
+    setCariPegawai("");
+  };
+
+  const tutupDropdownGaji = () => {
+    setShowGajiDropdown(false);
+    setCariPegawaiGaji("");
+  };
 
   useEffect(() => {
     const now = new Date();
@@ -581,16 +598,20 @@ export default function Home() {
 
   const resetForm = () => {
     setPegawaiTerpilih([]);
+    setCariPegawai("");
+    setShowDropdown(false);
     setTipe("");
     setNominal("");
     setSumberDana("");
   };
 
   const tambahPegawaiBaru = () => {
-    setShowDropdown(false);
+    const namaAwal = cariPegawai.trim();
+    tutupDropdownPegawai();
     Swal.fire({
       title: "Tambah Pegawai",
       input: "text",
+      inputValue: namaAwal,
       inputPlaceholder: "Masukkan nama pegawai baru...",
       showCancelButton: true,
       confirmButtonText: "Tambah",
@@ -621,6 +642,9 @@ export default function Home() {
             timer: 1500,
             showConfirmButton: false,
           });
+          setPegawaiTerpilih((prev) =>
+            prev.includes(res.value) ? prev : [...prev, res.value]
+          );
           ambilDataPegawai();
         }
       }
@@ -906,10 +930,17 @@ export default function Home() {
   };
 
   const togglePilihSemuaPegawaiGaji = () => {
-    if (gajiPegawaiModal.length === daftarPegawai.length) {
-      setGajiPegawaiModal([]);
+    const targetList = cariPegawaiGaji.trim() ? hasilCariPegawaiGaji : daftarPegawai;
+    if (targetList.length === 0) return;
+
+    const semuaTerpilih = targetList.every((nama) => gajiPegawaiModal.includes(nama));
+    if (semuaTerpilih) {
+      setGajiPegawaiModal((prev) => prev.filter((p) => !targetList.includes(p)));
     } else {
-      setGajiPegawaiModal([...daftarPegawai]);
+      setGajiPegawaiModal((prev) => {
+        const gabungan = new Set([...prev, ...targetList]);
+        return Array.from(gabungan);
+      });
     }
   };
 
@@ -1006,7 +1037,7 @@ export default function Home() {
     setGajiGapokMap(initGapok);
     setGajiSudahAdaBukti(buktiTersimpan);
     setGajiLabelPeriode(labelBulanTahun);
-    setShowGajiDropdown(false);
+    tutupDropdownGaji();
     setShowGajiModal(false);
     setActiveView("gajiPage");
   };
@@ -3070,7 +3101,7 @@ export default function Home() {
             padding: "16px",
           }}
           onClick={() => {
-            setShowGajiDropdown(false);
+            tutupDropdownGaji();
             setShowGajiModal(false);
           }}
         >
@@ -3090,7 +3121,7 @@ export default function Home() {
             {showGajiDropdown && (
               <div
                 style={{ position: "fixed", inset: 0, zIndex: 1000 }}
-                onClick={() => setShowGajiDropdown(false)}
+                onClick={tutupDropdownGaji}
               />
             )}
 
@@ -3110,7 +3141,7 @@ export default function Home() {
               <button
                 type="button"
                 onClick={() => {
-                  setShowGajiDropdown(false);
+                  tutupDropdownGaji();
                   setShowGajiModal(false);
                 }}
                 style={{
@@ -3161,21 +3192,99 @@ export default function Home() {
               </label>
               <div className="multi-select-container" style={{ flex: 1, zIndex: 1001 }}>
                 <div
-                  className="multi-select-header"
-                  onClick={() => setShowGajiDropdown(!showGajiDropdown)}
+                  className={`multi-select-search-box ${showGajiDropdown ? "active" : ""}`}
+                  style={{ flexWrap: "nowrap" }}
+                  onClick={() => {
+                    setShowGajiDropdown(true);
+                    setTimeout(() => gajiPegawaiInputRef.current?.focus(), 0);
+                  }}
                 >
-                  {gajiPegawaiModal.length === 0
-                    ? "-- Pilih Pegawai --"
-                    : gajiPegawaiModal.length === 1
-                    ? gajiPegawaiModal[0]
-                    : `${gajiPegawaiModal.length} Pegawai Dipilih`}
+                  {!showGajiDropdown && gajiPegawaiModal.length > 0 && !cariPegawaiGaji ? (
+                    <span
+                      style={{
+                        flex: 1,
+                        fontSize: "0.95rem",
+                        color: "#1a1a1a",
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                    >
+                      {gajiPegawaiModal.length === 1
+                        ? gajiPegawaiModal[0]
+                        : `${gajiPegawaiModal.length} Pegawai Dipilih`}
+                    </span>
+                  ) : (
+                    <input
+                      ref={gajiPegawaiInputRef}
+                      type="text"
+                      className="multi-select-search-input"
+                      style={{ minWidth: 0 }}
+                      placeholder={
+                        gajiPegawaiModal.length === 0
+                          ? "-- Ketik atau Pilih Pegawai --"
+                          : `Cari pegawai... (${gajiPegawaiModal.length} dipilih)`
+                      }
+                      value={cariPegawaiGaji}
+                      onFocus={() => setShowGajiDropdown(true)}
+                      onChange={(e) => {
+                        setCariPegawaiGaji(e.target.value);
+                        if (!showGajiDropdown) setShowGajiDropdown(true);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          tutupDropdownGaji();
+                        } else if (e.key === "Enter") {
+                          e.preventDefault();
+                          if (cariPegawaiGaji.trim() && hasilCariPegawaiGaji.length === 1) {
+                            togglePegawaiGajiModal(hasilCariPegawaiGaji[0]);
+                            setCariPegawaiGaji("");
+                          }
+                        }
+                      }}
+                    />
+                  )}
+                  <div className="multi-select-actions">
+                    {cariPegawaiGaji && (
+                      <button
+                        type="button"
+                        className="multi-select-icon-btn"
+                        title="Bersihkan pencarian"
+                        aria-label="Bersihkan pencarian"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setCariPegawaiGaji("");
+                          gajiPegawaiInputRef.current?.focus();
+                        }}
+                      >
+                        ×
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="multi-select-icon-btn"
+                      title={showGajiDropdown ? "Tutup daftar" : "Buka daftar"}
+                      aria-label={showGajiDropdown ? "Tutup daftar" : "Buka daftar"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (showGajiDropdown) {
+                          tutupDropdownGaji();
+                        } else {
+                          setShowGajiDropdown(true);
+                          setTimeout(() => gajiPegawaiInputRef.current?.focus(), 0);
+                        }
+                      }}
+                    >
+                      {showGajiDropdown ? "▴" : "▾"}
+                    </button>
+                  </div>
                 </div>
                 {showGajiDropdown && (
                   <div
                     className="multi-select-options"
                     style={{ display: "block", maxHeight: "230px", overflowY: "auto" }}
                   >
-                    {daftarPegawai.length > 0 && (
+                    {hasilCariPegawaiGaji.length > 0 && (
                       <label
                         style={{
                           borderBottom: "1px solid #eee",
@@ -3186,24 +3295,34 @@ export default function Home() {
                         <input
                           type="checkbox"
                           checked={
-                            daftarPegawai.length > 0 &&
-                            gajiPegawaiModal.length === daftarPegawai.length
+                            hasilCariPegawaiGaji.length > 0 &&
+                            hasilCariPegawaiGaji.every((nama) =>
+                              gajiPegawaiModal.includes(nama)
+                            )
                           }
                           onChange={togglePilihSemuaPegawaiGaji}
                         />{" "}
-                        Pilih Semua Pegawai
+                        {cariPegawaiGaji.trim()
+                          ? `Pilih Semua Hasil (${hasilCariPegawaiGaji.length})`
+                          : "Pilih Semua Pegawai"}
                       </label>
                     )}
-                    {daftarPegawai.map((nama) => (
-                      <label key={nama}>
-                        <input
-                          type="checkbox"
-                          checked={gajiPegawaiModal.includes(nama)}
-                          onChange={() => togglePegawaiGajiModal(nama)}
-                        />{" "}
-                        {nama}
-                      </label>
-                    ))}
+                    {hasilCariPegawaiGaji.length === 0 ? (
+                      <div className="multi-select-empty">
+                        Tidak ada pegawai yang mendekati &ldquo;{cariPegawaiGaji.trim()}&rdquo;.
+                      </div>
+                    ) : (
+                      hasilCariPegawaiGaji.map((nama) => (
+                        <label key={nama}>
+                          <input
+                            type="checkbox"
+                            checked={gajiPegawaiModal.includes(nama)}
+                            onChange={() => togglePegawaiGajiModal(nama)}
+                          />{" "}
+                          {nama}
+                        </label>
+                      ))
+                    )}
                   </div>
                 )}
               </div>
@@ -3222,7 +3341,7 @@ export default function Home() {
               <button
                 type="button"
                 onClick={() => {
-                  setShowGajiDropdown(false);
+                  tutupDropdownGaji();
                   setShowGajiModal(false);
                   bukaModalSaldoAwal();
                 }}
@@ -3246,7 +3365,7 @@ export default function Home() {
                   className="btn btn-outline"
                   style={{ width: "105px" }}
                   onClick={() => {
-                    setShowGajiDropdown(false);
+                    tutupDropdownGaji();
                     setShowGajiModal(false);
                   }}
                 >
@@ -3272,7 +3391,7 @@ export default function Home() {
           {showDropdown && (
             <div
               style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, zIndex: 9 }}
-              onClick={() => setShowDropdown(false)}
+              onClick={tutupDropdownPegawai}
             />
           )}
           <div
@@ -3343,32 +3462,128 @@ export default function Home() {
               </div>
             )}
             <div className="form-row">
-              <div className="form-group">
-                <label style={{ fontWeight: 600, width: "140px", flex: "0 0 140px", color: "#333" }}>
+              <div className="form-group" style={{ alignItems: "flex-start" }}>
+                <label
+                  style={{
+                    fontWeight: 600,
+                    width: "140px",
+                    flex: "0 0 140px",
+                    color: "#333",
+                    paddingTop: "10px",
+                  }}
+                >
                   Nama Pegawai
                 </label>
                 <div className="multi-select-container" style={{ zIndex: 10 }}>
-                  <div className="multi-select-header" onClick={() => setShowDropdown(!showDropdown)}>
-                    {pegawaiTerpilih.length === 0
-                      ? "-- Pilih Pegawai --"
-                      : pegawaiTerpilih.length === 1
-                      ? pegawaiTerpilih[0]
-                      : `${pegawaiTerpilih.length} Pegawai Dipilih`}
+                  <div
+                    className={`multi-select-search-box ${showDropdown ? "active" : ""}`}
+                    onClick={() => {
+                      setShowDropdown(true);
+                      pegawaiInputRef.current?.focus();
+                    }}
+                  >
+                    {pegawaiTerpilih.map((nama) => (
+                      <span key={nama} className="pegawai-chip">
+                        <span>{nama}</span>
+                        <button
+                          type="button"
+                          className="pegawai-chip-remove"
+                          aria-label={`Hapus ${nama}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            togglePegawai(nama);
+                          }}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+
+                    <input
+                      ref={pegawaiInputRef}
+                      type="text"
+                      className="multi-select-search-input"
+                      placeholder={
+                        pegawaiTerpilih.length === 0
+                          ? "-- Ketik atau Pilih Pegawai --"
+                          : "Ketik nama lagi..."
+                      }
+                      value={cariPegawai}
+                      onFocus={() => setShowDropdown(true)}
+                      onChange={(e) => {
+                        setCariPegawai(e.target.value);
+                        if (!showDropdown) setShowDropdown(true);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          tutupDropdownPegawai();
+                          pegawaiInputRef.current?.blur();
+                        } else if (e.key === "Enter") {
+                          e.preventDefault();
+                          if (cariPegawai.trim() && hasilCariPegawai.length === 1) {
+                            togglePegawai(hasilCariPegawai[0]);
+                            setCariPegawai("");
+                          }
+                        }
+                      }}
+                    />
+
+                    <div className="multi-select-actions">
+                      {cariPegawai && (
+                        <button
+                          type="button"
+                          className="multi-select-icon-btn"
+                          title="Bersihkan pencarian"
+                          aria-label="Bersihkan pencarian"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setCariPegawai("");
+                            pegawaiInputRef.current?.focus();
+                          }}
+                        >
+                          ×
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="multi-select-icon-btn"
+                        title={showDropdown ? "Tutup daftar" : "Buka daftar"}
+                        aria-label={showDropdown ? "Tutup daftar" : "Buka daftar"}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (showDropdown) {
+                            tutupDropdownPegawai();
+                          } else {
+                            setShowDropdown(true);
+                            pegawaiInputRef.current?.focus();
+                          }
+                        }}
+                      >
+                        {showDropdown ? "▴" : "▾"}
+                      </button>
+                    </div>
                   </div>
                   {showDropdown && (
                     <div className="multi-select-options" style={{ display: "block" }}>
-                      {daftarPegawai.map((nama) => (
-                        <label key={nama}>
-                          <input
-                            type="checkbox"
-                            checked={pegawaiTerpilih.includes(nama)}
-                            onChange={() => togglePegawai(nama)}
-                          />{" "}
-                          {nama}
-                        </label>
-                      ))}
+                      {hasilCariPegawai.length === 0 ? (
+                        <div className="multi-select-empty">
+                          Tidak ada pegawai yang mendekati &ldquo;{cariPegawai.trim()}&rdquo;.
+                        </div>
+                      ) : (
+                        hasilCariPegawai.map((nama) => (
+                          <label key={nama}>
+                            <input
+                              type="checkbox"
+                              checked={pegawaiTerpilih.includes(nama)}
+                              onChange={() => togglePegawai(nama)}
+                            />{" "}
+                            {nama}
+                          </label>
+                        ))
+                      )}
                       <div className="opsi-tambah-btn" onClick={tambahPegawaiBaru}>
                         + Tambah Pegawai Baru
+                        {cariPegawai.trim() ? ` "${cariPegawai.trim()}"` : ""}
                       </div>
                     </div>
                   )}
