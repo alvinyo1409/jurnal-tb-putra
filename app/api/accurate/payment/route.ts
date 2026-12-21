@@ -1,5 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { supabase } from '../../../../lib/supabase'
+import {
+  ACCURATE_START_DATE,
+  isSebelumAccurateTransaksi,
+} from '../../../../lib/accurate-cutoff'
 
 interface PaymentItem {
   nominal: number
@@ -164,6 +168,22 @@ export async function POST(request: NextRequest) {
     if (!tanggal || !tipe || !sumberDana || !Array.isArray(items) || items.length === 0) {
       return NextResponse.json(
         { error: 'Data transaksi belum lengkap untuk dikirim ke Accurate.' },
+        { status: 400 }
+      )
+    }
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(tanggal)) {
+      return NextResponse.json(
+        { error: 'Format tanggal transaksi tidak valid (harus YYYY-MM-DD).' },
+        { status: 400 }
+      )
+    }
+
+    if (isSebelumAccurateTransaksi(tanggal)) {
+      return NextResponse.json(
+        {
+          error: `Transaksi sebelum ${ACCURATE_START_DATE} hanya disimpan ke Supabase dan tidak dikirim ke Accurate Online.`,
+        },
         { status: 400 }
       )
     }

@@ -2,6 +2,10 @@
 import { useState, useEffect } from "react";
 import Swal from "sweetalert2";
 import { supabase } from "@/lib/supabase";
+import {
+  isSebelumAccurateGaji,
+  isSebelumAccurateTransaksi,
+} from "@/lib/accurate-cutoff";
 
 const NAMA_BULAN = [
   "Januari",
@@ -623,6 +627,115 @@ export default function Home() {
     });
   };
 
+  // ---------------- SIMPAN TRANSAKSI (SUPABASE + OPSIONAL ACCURATE) ----------------
+  const insertTransaksiKeSupabase = async (
+    rows: {
+      tanggal: string;
+      nama: string;
+      tipe: string;
+      nominal: number;
+      sumber_dana: string | null;
+      keterangan: string;
+      input_by: string;
+      no_bukti: string | null;
+    }[]
+  ) => {
+    const res = await supabase.from("transaksi").insert(rows);
+    // Fallback jika kolom sumber_dana di tabel Supabase memiliki constraint NOT NULL.
+    if (
+      res.error &&
+      res.error.code === "23502" &&
+      res.error.message?.includes("sumber_dana")
+    ) {
+      const rowsFallback = rows.map((r) => ({
+        ...r,
+        sumber_dana: r.sumber_dana ?? "-",
+      }));
+      return supabase.from("transaksi").insert(rowsFallback);
+    }
+    return res;
+  };
+
+  const prosesSimpanTransaksi = async ({
+    rows,
+    accurateItems,
+    keteranganHeader,
+    isMulti,
+  }: {
+    rows: {
+      tanggal: string;
+      nama: string;
+      tipe: string;
+      nominal: number;
+      sumber_dana: string | null;
+      keterangan: string;
+      input_by: string;
+    }[];
+    accurateItems: { nominal: number; keterangan?: string }[];
+    keteranganHeader: string;
+    isMulti: boolean;
+  }) => {
+    const hanyaSupabase = isSebelumAccurateTransaksi(tanggal);
+
+    Swal.fire({
+      title: hanyaSupabase
+        ? isMulti
+          ? "Menyimpan Multi Data ke Database..."
+          : "Menyimpan ke Database..."
+        : isMulti
+        ? "Memproses Multi Data ke Accurate & Database..."
+        : "Memproses ke Accurate & Database...",
+      allowOutsideClick: false,
+      didOpen: () => Swal.showLoading(),
+    });
+
+    if (hanyaSupabase) {
+      const payloadFinal = rows.map((row) => ({
+        ...row,
+        no_bukti: null,
+      }));
+      const { error } = await insertTransaksiKeSupabase(payloadFinal);
+      if (error) {
+        Swal.fire("Gagal Menyimpan ke Database", error.message, "error");
+      } else {
+        Swal.fire(
+          "Berhasil!",
+          isMulti
+            ? "Semua data multi-nominal tersimpan di Web/Supabase saja (tanggal sebelum 1 Nov 2026 tidak dikirim ke Accurate)."
+            : "Transaksi tersimpan di Web/Supabase saja (tanggal sebelum 1 Nov 2026 tidak dikirim ke Accurate).",
+          "success"
+        );
+        resetForm();
+      }
+      return;
+    }
+
+    try {
+      const noBukti = await kirimKeAccurate(accurateItems, keteranganHeader);
+      const payloadFinal = rows.map((row) => ({
+        ...row,
+        no_bukti: noBukti || null,
+      }));
+
+      const { error } = await insertTransaksiKeSupabase(payloadFinal);
+      if (error) {
+        Swal.fire("Tersimpan di Accurate, Gagal di Rekap Web", error.message, "warning");
+      } else {
+        Swal.fire(
+          "Berhasil!",
+          isMulti
+            ? `Semua data multi-nominal tersimpan di Web & Accurate${noBukti ? ` (No Bukti: ${noBukti})` : ""}!`
+            : `Transaksi tersimpan di Web & Accurate${noBukti ? ` (No Bukti: ${noBukti})` : ""}.`,
+          "success"
+        );
+        resetForm();
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Terjadi kesalahan koneksi Accurate.";
+      Swal.fire("Gagal Kirim ke Accurate", msg, "error");
+    }
+  };
+
   // ---------------- INPUT BIASA (1 PEGAWAI) ----------------
   const postData = async () => {
     if (isMultiPegawai) {
@@ -634,67 +747,55 @@ export default function Home() {
       });
     }
 
-    if (!tanggal || pegawaiTerpilih.length === 0 || !tipe || !nominal || !sumberDana) {
+    const wajibSumberDana = !isSebelumAccurateTransaksi(tanggal);
+    if (
+      !tanggal ||
+      pegawaiTerpilih.length === 0 ||
+      !tipe ||
+      !nominal ||
+      (wajibSumberDana && !sumberDana)
+    ) {
       return Swal.fire({
         icon: "warning",
         title: "Data Belum Lengkap",
-        text: "Mohon isi semua kolom!",
+        text: wajibSumberDana
+          ? "Mohon isi semua kolom!"
+          : "Mohon isi Tanggal, Nama Pegawai, Tipe Transaksi, dan Nominal!",
       });
     }
-
-    Swal.fire({
-      title: "Memproses ke Accurate & Database...",
-      allowOutsideClick: false,
-      didOpen: () => Swal.showLoading(),
-    });
 
     const nomAngka = Number(nominal.replace(/[^0-9]/g, ""));
     const namaPegawai = pegawaiTerpilih[0];
     const finalKeterangan =
       keteranganOtomatis || `Pengambilan ${tipe.toLowerCase()} a.n ${namaPegawai}`;
 
-    try {
-      const noBukti = await kirimKeAccurate(
-        [{ nominal: nomAngka, keterangan: "" }],
-        finalKeterangan
-      );
-
-      const payload = [
+    await prosesSimpanTransaksi({
+      rows: [
         {
           tanggal,
           nama: namaPegawai,
           tipe,
           nominal: nomAngka,
-          sumber_dana: sumberDana,
+          sumber_dana: sumberDana.trim() || null,
           keterangan: finalKeterangan,
           input_by: userAktif,
-          no_bukti: noBukti || null,
         },
-      ];
-
-      const { error } = await supabase.from("transaksi").insert(payload);
-      if (error) {
-        Swal.fire("Tersimpan di Accurate, Gagal di Rekap Web", error.message, "warning");
-      } else {
-        Swal.fire(
-          "Berhasil!",
-          `Transaksi tersimpan di Web & Accurate${noBukti ? ` (No Bukti: ${noBukti})` : ""}.`,
-          "success"
-        );
-        resetForm();
-      }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Terjadi kesalahan koneksi Accurate.";
-      Swal.fire("Gagal Kirim ke Accurate", msg, "error");
-    }
+      ],
+      accurateItems: [{ nominal: nomAngka, keterangan: "" }],
+      keteranganHeader: finalKeterangan,
+      isMulti: false,
+    });
   };
 
   // ---------------- FITUR MULTI NOMINAL ----------------
   const bukaMultiNominal = () => {
-    if (!tanggal || pegawaiTerpilih.length === 0 || !tipe || !sumberDana) {
+    const wajibSumberDana = !isSebelumAccurateTransaksi(tanggal);
+    if (!tanggal || pegawaiTerpilih.length === 0 || !tipe || (wajibSumberDana && !sumberDana)) {
       return Swal.fire(
         "Perhatian",
-        "Pilih Tanggal, Pegawai, Tipe Transaksi, dan Sumber Dana di form utama dulu!",
+        wajibSumberDana
+          ? "Pilih Tanggal, Pegawai, Tipe Transaksi, dan Sumber Dana di form utama dulu!"
+          : "Pilih Tanggal, Pegawai, dan Tipe Transaksi di form utama dulu!",
         "warning"
       );
     }
@@ -753,7 +854,7 @@ export default function Home() {
         });
       },
       preConfirm: () => {
-        if (!sumberDana) {
+        if (!isSebelumAccurateTransaksi(tanggal) && !sumberDana) {
           Swal.showValidationMessage("Sumber Dana di form utama belum dipilih!");
           return false;
         }
@@ -770,7 +871,7 @@ export default function Home() {
             nama: pegawaiTerpilih[i],
             tipe,
             nominal: Number(nom.replace(/[^0-9]/g, "")),
-            sumber_dana: sumberDana,
+            sumber_dana: sumberDana.trim() || null,
             keterangan: ket,
             input_by: userAktif,
           });
@@ -779,44 +880,20 @@ export default function Home() {
       },
     }).then(async (result) => {
       if (result.isConfirmed && Array.isArray(result.value)) {
-        Swal.fire({
-          title: "Memproses Multi Data ke Accurate & Database...",
-          allowOutsideClick: false,
-          didOpen: () => Swal.showLoading(),
+        const accurateItems = result.value.map(
+          (row: { nominal: number; keterangan: string }) => ({
+            nominal: row.nominal,
+            keterangan: row.keterangan,
+          })
+        );
+        const keteranganHeaderGabungan = `Pengambilan ${tipe.toLowerCase()} a.n ${pegawaiTerpilih.join(", ")}`;
+
+        await prosesSimpanTransaksi({
+          rows: result.value,
+          accurateItems,
+          keteranganHeader: keteranganHeaderGabungan,
+          isMulti: true,
         });
-
-        try {
-          const accurateItems = result.value.map(
-            (row: { nominal: number; keterangan: string }) => ({
-              nominal: row.nominal,
-              keterangan: row.keterangan,
-            })
-          );
-
-          const keteranganHeaderGabungan = `Pengambilan ${tipe.toLowerCase()} a.n ${pegawaiTerpilih.join(", ")}`;
-
-          const noBukti = await kirimKeAccurate(accurateItems, keteranganHeaderGabungan);
-
-          const payloadFinal = result.value.map((row: any) => ({
-            ...row,
-            no_bukti: noBukti || null,
-          }));
-
-          const { error } = await supabase.from("transaksi").insert(payloadFinal);
-          if (error) {
-            Swal.fire("Tersimpan di Accurate, Gagal di Rekap Web", error.message, "warning");
-          } else {
-            Swal.fire(
-              "Berhasil!",
-              `Semua data multi-nominal tersimpan di Web & Accurate${noBukti ? ` (No Bukti: ${noBukti})` : ""}!`,
-              "success"
-            );
-            resetForm();
-          }
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : "Terjadi kesalahan koneksi Accurate.";
-          Swal.fire("Gagal Kirim ke Accurate", msg, "error");
-        }
       }
     });
   };
@@ -974,13 +1051,23 @@ export default function Home() {
     }
 
     const totalSisaGaji = totalGapok - totalPotongan;
+    const hanyaSupabaseGaji = isSebelumAccurateGaji(gajiPeriode);
 
     // Konfirmasi sebelum memproses (terutama jika bulan ini sudah pernah memiliki No Bukti Jurnal Accurate)
     const konfirmasi = await Swal.fire({
-      title: gajiSudahAdaBukti
+      title: hanyaSupabaseGaji
+        ? `Simpan Gaji Periode ${gajiLabelPeriode}?`
+        : gajiSudahAdaBukti
         ? `Periode Ini Sudah Pernah Dipost (${gajiSudahAdaBukti})`
         : `Post Gaji Periode ${gajiLabelPeriode}?`,
-      html: gajiSudahAdaBukti
+      html: hanyaSupabaseGaji
+        ? `<div style="text-align:left; font-size:0.95rem;">
+             • Total Gapok Utuh: <b>Rp ${totalGapok.toLocaleString("id-ID")}</b><br/>
+             • Total Potongan (UM + Kasbon): <b>Rp ${totalPotongan.toLocaleString("id-ID")}</b><br/>
+             • Total Sisa Hutang Gaji: <b>Rp ${totalSisaGaji.toLocaleString("id-ID")}</b><br/><br/>
+             Periode sebelum <b>November 2026</b>: data hanya disimpan ke <b>Database Web (Supabase)</b> dan <b>tidak dikirim ke Accurate Online</b>.
+           </div>`
+        : gajiSudahAdaBukti
         ? `<div style="text-align:left; font-size:0.92rem;">
              Periode <b>${gajiLabelPeriode}</b> sebelumnya sudah tercatat dengan No Bukti Accurate <b>${gajiSudahAdaBukti}</b>.<br/><br/>
              Pilih <b>"Update Web & Kirim Jurnal Baru"</b> jika ingin membuat Jurnal Umum baru di Accurate, atau pilih <b>"Update Web Saja"</b> agar tidak dobel di Accurate.
@@ -993,8 +1080,12 @@ export default function Home() {
            </div>`,
       icon: "question",
       showCancelButton: true,
-      showDenyButton: Boolean(gajiSudahAdaBukti),
-      confirmButtonText: gajiSudahAdaBukti ? "Update Web & Kirim Jurnal Baru" : "Ya, POST Sekarang",
+      showDenyButton: !hanyaSupabaseGaji && Boolean(gajiSudahAdaBukti),
+      confirmButtonText: hanyaSupabaseGaji
+        ? "Ya, Simpan ke Supabase"
+        : gajiSudahAdaBukti
+        ? "Update Web & Kirim Jurnal Baru"
+        : "Ya, POST Sekarang",
       denyButtonText: "Update Web Saja",
       cancelButtonText: "Batal",
       confirmButtonColor: "#ffcc00",
@@ -1003,10 +1094,12 @@ export default function Home() {
 
     if (konfirmasi.isDismissed) return;
 
-    const kirimJurnalBaru = konfirmasi.isConfirmed;
+    const kirimJurnalBaru = !hanyaSupabaseGaji && konfirmasi.isConfirmed;
 
     Swal.fire({
-      title: kirimJurnalBaru
+      title: hanyaSupabaseGaji
+        ? "Menyimpan Data Gapok ke Database Web (Supabase)..."
+        : kirimJurnalBaru
         ? "Menyimpan Gaji & Mengirim Jurnal Umum ke Accurate..."
         : "Memperbarui Data Gapok di Database Web...",
       allowOutsideClick: false,
@@ -1066,7 +1159,9 @@ export default function Home() {
         setGajiSudahAdaBukti(nomorBuktiFinal || null);
         Swal.fire(
           "Berhasil!",
-          kirimJurnalBaru
+          hanyaSupabaseGaji
+            ? `Data Gaji ${gajiLabelPeriode} berhasil disimpan di Web/Supabase (periode sebelum November 2026 tidak dikirim ke Accurate)!`
+            : kirimJurnalBaru
             ? `Data Gaji ${gajiLabelPeriode} tersimpan di Web & Jurnal Umum Accurate${
                 nomorBuktiFinal ? ` (No Bukti: ${nomorBuktiFinal})` : ""
               }!`
@@ -1496,6 +1591,23 @@ export default function Home() {
           <div style={{ fontSize: "1rem", fontWeight: 600, color: "#555" }}>
             Per {gajiLabelPeriode}
           </div>
+          {isSebelumAccurateGaji(gajiPeriode) && (
+            <div
+              style={{
+                display: "inline-block",
+                marginTop: "8px",
+                padding: "4px 12px",
+                borderRadius: "20px",
+                backgroundColor: "#fef3c7",
+                color: "#92400e",
+                border: "1px solid #fcd34d",
+                fontSize: "0.82rem",
+                fontWeight: 700,
+              }}
+            >
+              Mode Sebelum Nov 2026: Hanya tersimpan ke Supabase (tanpa Jurnal Accurate)
+            </div>
+          )}
           {gajiSudahAdaBukti && (
             <div
               style={{
@@ -3214,6 +3326,22 @@ export default function Home() {
                 />
               </div>
             </div>
+            {isSebelumAccurateTransaksi(tanggal) && (
+              <div
+                style={{
+                  backgroundColor: "#fffbeb",
+                  border: "1px solid #fcd34d",
+                  color: "#92400e",
+                  padding: "8px 12px",
+                  borderRadius: "6px",
+                  fontSize: "0.84rem",
+                  fontWeight: 600,
+                  marginBottom: "18px",
+                }}
+              >
+                Mode Input Sebelum 1 Nov 2026: Data hanya masuk ke Supabase (tidak dikirim ke Accurate Online) dan Sumber Dana bersifat opsional.
+              </div>
+            )}
             <div className="form-row">
               <div className="form-group">
                 <label style={{ fontWeight: 600, width: "140px", flex: "0 0 140px", color: "#333" }}>
@@ -3296,10 +3424,12 @@ export default function Home() {
                   style={{ height: "42px" }}
                   value={sumberDana}
                   onChange={(e) => setSumberDana(e.target.value)}
-                  required
+                  required={!isSebelumAccurateTransaksi(tanggal)}
                 >
-                  <option value="" disabled>
-                    -- Pilih Sumber Dana --
+                  <option value="" disabled={!isSebelumAccurateTransaksi(tanggal)}>
+                    {isSebelumAccurateTransaksi(tanggal)
+                      ? "-- Opsional (Boleh Kosong) --"
+                      : "-- Pilih Sumber Dana --"}
                   </option>
                   <option value="Kas Kasir 1">Kas Kasir 1</option>
                   <option value="Kas Kasir 2">Kas Kasir 2</option>

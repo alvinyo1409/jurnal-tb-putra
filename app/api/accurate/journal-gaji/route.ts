@@ -1,5 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { supabase } from '../../../../lib/supabase'
+import {
+  ACCURATE_START_PERIODE,
+  isSebelumAccurateGaji,
+} from '../../../../lib/accurate-cutoff'
 
 // Pastikan 3 nama akun di bawah ini sama persis dengan Daftar Akun di Accurate Online:
 const AKUN_BEBAN_GAJI = 'Beban Gaji, Upah & Honorer, Lembur'
@@ -161,6 +165,22 @@ export async function POST(request: NextRequest) {
     if (!periode || Number(totalGapok) <= 0) {
       return NextResponse.json(
         { error: 'Total Gapok harus lebih besar dari 0 untuk diposting.' },
+        { status: 400 }
+      )
+    }
+
+    if (!/^\d{4}-\d{2}$/.test(periode)) {
+      return NextResponse.json(
+        { error: 'Format periode gaji tidak valid (harus YYYY-MM).' },
+        { status: 400 }
+      )
+    }
+
+    if (isSebelumAccurateGaji(periode)) {
+      return NextResponse.json(
+        {
+          error: `Jurnal gaji periode sebelum ${ACCURATE_START_PERIODE} hanya disimpan ke Supabase dan tidak dikirim ke Accurate Online.`,
+        },
         { status: 400 }
       )
     }
