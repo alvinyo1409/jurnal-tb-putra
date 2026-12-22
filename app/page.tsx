@@ -25,7 +25,6 @@ const NAMA_BULAN = [
 
 interface HutangGajiRow {
   nama: string;
-  saldoAwal: number;
   totalGapok: number;
   uangMakan: number;
   kasbon: number;
@@ -58,7 +57,7 @@ interface TransaksiListRow extends TransaksiDetailRow {
   created_at?: string | null;
 }
 
-type JenisMutasiHutang = "SALDO_AWAL" | "GAPOK" | "Uang Makan" | "Kasbon" | "Upah";
+type JenisMutasiHutang = "GAPOK" | "Uang Makan" | "Kasbon" | "Upah";
 
 interface MutasiHutangItem {
   key: string;
@@ -92,7 +91,6 @@ const BADGE_JENIS_MUTASI: Record<
   JenisMutasiHutang,
   { bg: string; color: string; border: string }
 > = {
-  SALDO_AWAL: { bg: "#fef3c7", color: "#92400e", border: "#fcd34d" },
   GAPOK: { bg: "#dcfce7", color: "#166534", border: "#86efac" },
   "Uang Makan": { bg: "#fee2e2", color: "#991b1b", border: "#fca5a5" },
   Kasbon: { bg: "#ffedd5", color: "#9a3412", border: "#fdba74" },
@@ -106,9 +104,8 @@ function formatRupiahSigned(nilai: number, prefixPlus = false): string {
   return nilai.toLocaleString("id-ID");
 }
 
-/** Mengubah kode periode '0000-00' atau 'YYYY-MM' menjadi label bulan Indonesia. */
+/** Mengubah kode periode 'YYYY-MM' menjadi label bulan Indonesia. */
 function formatLabelPeriode(periode: string): string {
-  if (periode === "0000-00") return "Saldo Awal";
   const [yearStr, monthStr] = periode.split("-");
   const bulanIdx = Number(monthStr) - 1;
   const namaBulan = NAMA_BULAN[bulanIdx];
@@ -154,26 +151,7 @@ function bangunMutasiPegawai(
 
   gajiRows.forEach((g, idx) => {
     const gapokNum = Number(g.gapok) || 0;
-    if (gapokNum === 0) return;
-
-    if (g.periode === "0000-00") {
-      items.push({
-        key: `sa-${idx}`,
-        sortDate: "0000-00-00",
-        orderRank: 0,
-        tanggalLabel: "Saldo Awal",
-        periodeKey: "0000-00",
-        jenis: "SALDO_AWAL",
-        jenisLabel: "Saldo Awal",
-        keterangan: "Saldo awal hutang gaji sebelum sistem digunakan",
-        sumberDana: "-",
-        noBukti: g.no_bukti || "-",
-        inputBy: g.input_by || "-",
-        masuk: gapokNum > 0 ? gapokNum : 0,
-        keluar: gapokNum < 0 ? Math.abs(gapokNum) : 0,
-      });
-      return;
-    }
+    if (gapokNum === 0 || !g.periode || g.periode === "0000-00") return;
 
     const tglAkhirBulan = getAkhirBulanIso(g.periode);
     const labelBulan = formatLabelPeriode(g.periode);
@@ -239,9 +217,7 @@ function bangunRingkasanBulanPegawai(
   let saldoBerjalan = 0;
 
   gajiRows.forEach((g) => {
-    if (g.periode === "0000-00") {
-      saldoBerjalan += Number(g.gapok) || 0;
-    } else if (g.periode) {
+    if (g.periode && g.periode !== "0000-00") {
       periodeSet.add(g.periode);
     }
   });
@@ -1231,101 +1207,6 @@ export default function Home() {
     }
   };
 
-  // ---------------- FITUR SALDO AWAL HUTANG GAJI (PERIODE '0000-00') ----------------
-  const bukaModalSaldoAwal = async () => {
-    if (!isAdmin) return;
-
-    Swal.fire({ title: "Memuat Saldo Awal...", didOpen: () => Swal.showLoading() });
-
-    const { data, error } = await supabase
-      .from("gaji_bulanan")
-      .select("nama, gapok")
-      .eq("periode", "0000-00");
-
-    Swal.close();
-
-    if (error) {
-      return Swal.fire(
-        "Gagal Memuat",
-        `Pastikan tabel gaji_bulanan sudah dibuat di Supabase. (${error.message})`,
-        "error"
-      );
-    }
-
-    const mapSaldo: Record<string, number> = {};
-    (data || []).forEach((d: any) => {
-      mapSaldo[d.nama] = Number(d.gapok) || 0;
-    });
-
-    let htmlRows = `
-      <div style="max-height: 380px; overflow-y: auto; text-align: left;">
-        <p style="font-size:0.86rem; color:#555; margin-bottom:12px;">
-          Isi sisa tabungan/hutang gaji pegawai dari bulan-bulan <b>sebelum sistem ini digunakan</b> (kosongkan atau isi 0 jika mulai dari nol).
-        </p>
-        <table class="table-multi">
-          <thead><tr><th>Nama Pegawai</th><th width="200">Saldo Awal Hutang Gaji (Rp)</th></tr></thead>
-          <tbody>
-    `;
-
-    daftarPegawai.forEach((nama, idx) => {
-      const nilaiAwal = mapSaldo[nama] ? mapSaldo[nama].toLocaleString("id-ID") : "";
-      htmlRows += `
-        <tr>
-          <td style="font-weight:600;">${nama}</td>
-          <td>
-            <input type="text" id="sa_nom_${idx}" class="form-control swal-sa-nom" placeholder="0" value="${nilaiAwal}" style="text-align:right;">
-          </td>
-        </tr>
-      `;
-    });
-
-    htmlRows += `</tbody></table></div>`;
-
-    Swal.fire({
-      title: "Atur Saldo Awal Hutang Gaji",
-      html: htmlRows,
-      width: 600,
-      showCancelButton: true,
-      confirmButtonText: "Simpan Saldo Awal",
-      cancelButtonText: "Batal",
-      confirmButtonColor: "#ffcc00",
-      didOpen: () => {
-        document.querySelectorAll(".swal-sa-nom").forEach((inp) => {
-          inp.addEventListener("keyup", (e) => {
-            const target = e.target as HTMLInputElement;
-            const angka = target.value.replace(/[^0-9]/g, "");
-            target.value = angka ? Number(angka).toLocaleString("id-ID") : "";
-          });
-        });
-      },
-      preConfirm: () => {
-        return daftarPegawai.map((nama, idx) => {
-          const valStr = (document.getElementById(`sa_nom_${idx}`) as HTMLInputElement).value;
-          return {
-            periode: "0000-00",
-            nama,
-            gapok: Number(valStr.replace(/[^0-9]/g, "")) || 0,
-            input_by: userAktif,
-            updated_at: new Date().toISOString(),
-          };
-        });
-      },
-    }).then(async (res) => {
-      if (res.isConfirmed && Array.isArray(res.value)) {
-        Swal.fire({ title: "Menyimpan Saldo Awal...", didOpen: () => Swal.showLoading() });
-        const { error: saveErr } = await supabase
-          .from("gaji_bulanan")
-          .upsert(res.value, { onConflict: "periode,nama" });
-
-        if (saveErr) {
-          Swal.fire("Gagal", saveErr.message, "error");
-        } else {
-          Swal.fire("Berhasil!", "Saldo awal hutang gaji berhasil disimpan.", "success");
-        }
-      }
-    });
-  };
-
   // ================= FUNGSI REPORT =================
   const bukaFilterTanggal = (jenis: string) => {
     if (jenis === "LIST" && !isAdmin) return;
@@ -1639,7 +1520,7 @@ export default function Home() {
           <label style="font-weight:600; display:block; margin-bottom:6px;">Akumulasi Sampai Periode Bulan:</label>
           <input type="month" id="swal_periode_hutang" class="swal2-input" value="${defaultBulan}" style="width:90%; margin:0;">
           <p style="font-size:0.82rem; color:#666; margin-top:10px;">
-            Menghitung seluruh akumulasi Saldo Awal + Gapok dikurangi Uang Makan, Kasbon, dan Pengambilan Gaji hingga akhir bulan terpilih.
+            Menghitung seluruh akumulasi Gapok dikurangi Uang Makan, Kasbon, dan Pengambilan Gaji hingga akhir bulan terpilih.
           </p>
         </div>
       `,
@@ -1674,6 +1555,7 @@ export default function Home() {
         supabase
           .from("gaji_bulanan")
           .select("periode, nama, gapok")
+          .neq("periode", "0000-00")
           .lte("periode", sampaiPeriode)
           .order("periode", { ascending: true })
           .order("nama", { ascending: true })
@@ -1718,7 +1600,6 @@ export default function Home() {
     semuaNama.forEach((nama) => {
       mapRekap[nama] = {
         nama,
-        saldoAwal: 0,
         totalGapok: 0,
         uangMakan: 0,
         kasbon: 0,
@@ -1728,12 +1609,8 @@ export default function Home() {
     });
 
     resGaji.data.forEach((g) => {
-      if (!mapRekap[g.nama]) return;
-      if (g.periode === "0000-00") {
-        mapRekap[g.nama].saldoAwal += Number(g.gapok) || 0;
-      } else {
-        mapRekap[g.nama].totalGapok += Number(g.gapok) || 0;
-      }
+      if (!mapRekap[g.nama] || g.periode === "0000-00") return;
+      mapRekap[g.nama].totalGapok += Number(g.gapok) || 0;
     });
 
     resTrans.data.forEach((t) => {
@@ -1747,13 +1624,11 @@ export default function Home() {
     const rowsHasil = semuaNama
       .map((nama) => {
         const r = mapRekap[nama];
-        r.sisaHutang =
-          r.saldoAwal + r.totalGapok - (r.uangMakan + r.kasbon + r.ambilGaji);
+        r.sisaHutang = r.totalGapok - (r.uangMakan + r.kasbon + r.ambilGaji);
         return r;
       })
       .filter(
         (r) =>
-          r.saldoAwal !== 0 ||
           r.totalGapok !== 0 ||
           r.uangMakan !== 0 ||
           r.kasbon !== 0 ||
@@ -1784,6 +1659,7 @@ export default function Home() {
           .from("gaji_bulanan")
           .select("periode, nama, gapok, no_bukti, input_by, updated_at")
           .eq("nama", row.nama)
+          .neq("periode", "0000-00")
           .lte("periode", hutangGajiPeriode)
           .order("periode", { ascending: true })
           .range(from, to)
@@ -2502,7 +2378,6 @@ export default function Home() {
       );
     }
 
-    let totSaldoAwal = 0;
     let totGapok = 0;
     let totUM = 0;
     let totKasbon = 0;
@@ -2510,7 +2385,6 @@ export default function Home() {
     let totSisaHutang = 0;
 
     hutangGajiRows.forEach((r) => {
-      totSaldoAwal += r.saldoAwal;
       totGapok += r.totalGapok;
       totUM += r.uangMakan;
       totKasbon += r.kasbon;
@@ -2520,35 +2394,11 @@ export default function Home() {
 
     return (
       <>
-        {isAdmin && (
-          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: "14px" }}>
-            <button
-              type="button"
-              onClick={async () => {
-                await bukaModalSaldoAwal();
-              }}
-              style={{
-                padding: "8px 16px",
-                backgroundColor: "#1a1a1a",
-                color: "#ffcc00",
-                border: "1.5px solid #ffcc00",
-                borderRadius: "6px",
-                fontWeight: 700,
-                fontSize: "0.85rem",
-                cursor: "pointer",
-              }}
-            >
-              + Atur Saldo Awal Pegawai
-            </button>
-          </div>
-        )}
-
         <div className="report-table-wrapper">
           <table className="table-report">
             <thead>
               <tr>
                 <th style={{ textAlign: "left" }}>Nama Pegawai</th>
-                <th>Saldo Awal</th>
                 <th>Akumulasi Gapok</th>
                 <th>Pot. Uang Makan</th>
                 <th>Pot. Kasbon</th>
@@ -2589,7 +2439,6 @@ export default function Home() {
                         <span>{row.nama}</span>
                       </div>
                     </td>
-                    <td>{row.saldoAwal > 0 ? row.saldoAwal.toLocaleString("id-ID") : "-"}</td>
                     <td>{row.totalGapok > 0 ? row.totalGapok.toLocaleString("id-ID") : "-"}</td>
                     <td style={{ color: row.uangMakan > 0 ? "#dc2626" : "inherit" }}>
                       {row.uangMakan > 0 ? `- ${row.uangMakan.toLocaleString("id-ID")}` : "-"}
@@ -2618,7 +2467,6 @@ export default function Home() {
             <tfoot>
               <tr>
                 <td style={{ fontWeight: "bold", textAlign: "left" }}>TOTAL KESELURUHAN</td>
-                <td>{totSaldoAwal > 0 ? totSaldoAwal.toLocaleString("id-ID") : "-"}</td>
                 <td>{totGapok > 0 ? totGapok.toLocaleString("id-ID") : "-"}</td>
                 <td style={{ color: "#dc2626" }}>
                   {totUM > 0 ? `- ${totUM.toLocaleString("id-ID")}` : "-"}
@@ -3199,12 +3047,6 @@ export default function Home() {
 
     const kartuRingkasan = [
       {
-        label: "Saldo Awal",
-        value: formatRupiahSigned(detailHutangRow.saldoAwal),
-        color: "#1a1a1a",
-        bg: "#f8f9fa",
-      },
-      {
         label: "Akumulasi Gapok",
         value: formatRupiahSigned(detailHutangRow.totalGapok, true),
         color: "#166534",
@@ -3473,7 +3315,6 @@ export default function Home() {
                       }
                     >
                       <option value="SEMUA">Semua Jenis</option>
-                      <option value="SALDO_AWAL">Saldo Awal</option>
                       <option value="GAPOK">Gapok Utuh</option>
                       <option value="Uang Makan">Uang Makan</option>
                       <option value="Kasbon">Kasbon</option>
@@ -3670,35 +3511,6 @@ export default function Home() {
                     </tr>
                   </thead>
                   <tbody>
-                    {detailHutangRow.saldoAwal !== 0 && (
-                      <tr style={{ backgroundColor: "#fffbeb" }}>
-                        <td style={{ fontWeight: 700, textAlign: "left" }}>
-                          Saldo Awal (Sebelum Sistem)
-                        </td>
-                        <td>-</td>
-                        <td>-</td>
-                        <td>-</td>
-                        <td>-</td>
-                        <td
-                          style={{
-                            fontWeight: 700,
-                            color: detailHutangRow.saldoAwal < 0 ? "#dc2626" : "#166534",
-                          }}
-                        >
-                          {formatRupiahSigned(detailHutangRow.saldoAwal, true)}
-                        </td>
-                        <td
-                          style={{
-                            fontWeight: 800,
-                            backgroundColor: "#fce4d6",
-                            color: detailHutangRow.saldoAwal < 0 ? "#dc2626" : "#111",
-                          }}
-                        >
-                          {formatRupiahSigned(detailHutangRow.saldoAwal)}
-                        </td>
-                      </tr>
-                    )}
-
                     {detailRingkasanBulan.length === 0 ? (
                       <tr>
                         <td colSpan={7} style={{ textAlign: "center", padding: "24px", color: "#777" }}>
@@ -3779,13 +3591,13 @@ export default function Home() {
                       <td
                         style={{
                           color:
-                            detailHutangRow.sisaHutang - detailHutangRow.saldoAwal < 0
+                            detailHutangRow.sisaHutang < 0
                               ? "#dc2626"
                               : "#166534",
                         }}
                       >
                         {formatRupiahSigned(
-                          detailHutangRow.sisaHutang - detailHutangRow.saldoAwal,
+                          detailHutangRow.sisaHutang,
                           true
                         )}
                       </td>
@@ -4121,58 +3933,34 @@ export default function Home() {
               </div>
             </div>
 
-            {/* Tombol Saldo Awal & Buat */}
+            {/* Tombol Batal & Buat */}
             <div
               style={{
                 display: "flex",
-                justifyContent: "space-between",
+                justifyContent: "flex-end",
                 alignItems: "center",
                 gap: "10px",
-                flexWrap: "wrap",
               }}
             >
               <button
                 type="button"
+                className="btn btn-outline"
+                style={{ width: "105px" }}
                 onClick={() => {
                   tutupDropdownGaji();
                   setShowGajiModal(false);
-                  bukaModalSaldoAwal();
-                }}
-                style={{
-                  background: "none",
-                  border: "none",
-                  color: "#b38600",
-                  fontWeight: 700,
-                  fontSize: "0.85rem",
-                  cursor: "pointer",
-                  textDecoration: "underline",
-                  padding: 0,
                 }}
               >
-                + Atur Saldo Awal
+                Batal
               </button>
-
-              <div style={{ display: "flex", gap: "10px" }}>
-                <button
-                  type="button"
-                  className="btn btn-outline"
-                  style={{ width: "105px" }}
-                  onClick={() => {
-                    tutupDropdownGaji();
-                    setShowGajiModal(false);
-                  }}
-                >
-                  Batal
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-kuning"
-                  style={{ width: "125px" }}
-                  onClick={prosesBuatPerhitunganGaji}
-                >
-                  Buat
-                </button>
-              </div>
+              <button
+                type="button"
+                className="btn btn-kuning"
+                style={{ width: "125px" }}
+                onClick={prosesBuatPerhitunganGaji}
+              >
+                Buat
+              </button>
             </div>
           </div>
         </div>
