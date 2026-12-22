@@ -2020,7 +2020,9 @@ export default function Home() {
                 fontSize: "0.95rem",
               }}
             >
-              TOTAL
+              {gajiLabelPeriode
+                ? `TOTAL ${gajiLabelPeriode.toUpperCase()}`
+                : "TOTAL"}
             </div>
 
             {/* Total Gapok Utuh */}
