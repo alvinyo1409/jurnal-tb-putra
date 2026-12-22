@@ -53,6 +53,11 @@ interface TransaksiDetailRow {
   no_bukti?: string | null;
 }
 
+interface TransaksiListRow extends TransaksiDetailRow {
+  id?: number | string;
+  created_at?: string | null;
+}
+
 type JenisMutasiHutang = "SALDO_AWAL" | "GAPOK" | "Uang Makan" | "Kasbon" | "Upah";
 
 interface MutasiHutangItem {
@@ -327,6 +332,23 @@ export default function Home() {
   const [hutangGajiPeriode, setHutangGajiPeriode] = useState("");
   const [hutangGajiBatasTanggal, setHutangGajiBatasTanggal] = useState("");
 
+  // ================= STATE LIST TRANSAKSI (KHUSUS ADMIN) =================
+  const [listTransaksiRows, setListTransaksiRows] = useState<TransaksiListRow[]>([]);
+  const [listFilterDari, setListFilterDari] = useState("");
+  const [listFilterKe, setListFilterKe] = useState("");
+  const [listFilterTipe, setListFilterTipe] = useState("SEMUA");
+  const [listFilterCari, setListFilterCari] = useState("");
+
+  const [showEditTransaksiModal, setShowEditTransaksiModal] = useState(false);
+  const [editingTransaksi, setEditingTransaksi] = useState<TransaksiListRow | null>(null);
+  const [editTanggal, setEditTanggal] = useState("");
+  const [editNama, setEditNama] = useState("");
+  const [editTipe, setEditTipe] = useState("");
+  const [editNominal, setEditNominal] = useState("");
+  const [editSumberDana, setEditSumberDana] = useState("");
+  const [editKeterangan, setEditKeterangan] = useState("");
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+
   // ================= STATE MODAL DETAIL HUTANG GAJI PER PEGAWAI =================
   const [showDetailHutangModal, setShowDetailHutangModal] = useState(false);
   const [detailHutangRow, setDetailHutangRow] = useState<HutangGajiRow | null>(null);
@@ -570,6 +592,9 @@ export default function Home() {
     setShowGajiModal(false);
     setShowDetailHutangModal(false);
     setDetailHutangRow(null);
+    setShowEditTransaksiModal(false);
+    setEditingTransaksi(null);
+    setListTransaksiRows([]);
     setActiveView("form");
     setIsLoggedIn(false);
   };
@@ -1303,8 +1328,17 @@ export default function Home() {
 
   // ================= FUNGSI REPORT =================
   const bukaFilterTanggal = (jenis: string) => {
+    if (jenis === "LIST" && !isAdmin) return;
+
+    const judulModal =
+      jenis === "REKAP"
+        ? "Filter Rekap Transaksi"
+        : jenis === "DETAIL"
+        ? "Filter Detail Transaksi"
+        : "Filter List Transaksi";
+
     Swal.fire({
-      title: `Filter ${jenis === "REKAP" ? "Rekap" : "Detail"} Transaksi`,
+      title: judulModal,
       html: `
         <div style="text-align: left; margin: 10px 0;">
             <label style="font-weight:600; display:block; margin-bottom:5px;">Dari Tanggal:</label>
@@ -1334,7 +1368,13 @@ export default function Home() {
         return { dari, ke };
       },
     }).then((res) => {
-      if (res.isConfirmed) tarikDataReport(jenis, res.value.dari, res.value.ke);
+      if (res.isConfirmed) {
+        if (jenis === "LIST") {
+          tarikDataListTransaksi(res.value.dari, res.value.ke);
+        } else {
+          tarikDataReport(jenis, res.value.dari, res.value.ke);
+        }
+      }
     });
   };
 
@@ -1356,6 +1396,235 @@ export default function Home() {
       setReportData(data || []);
       setActiveView("reportResult");
     }
+  };
+
+  // ---------------- LIST TRANSAKSI (EDIT / HAPUS SUPABASE KHUSUS ADMIN) ----------------
+  const tarikDataListTransaksi = async (
+    dari: string,
+    ke: string,
+    pertahankanFilterInline = false
+  ) => {
+    if (!isAdmin) return;
+    if (!dari || !ke) {
+      return Swal.fire("Perhatian", "Isi tanggal Dari dan Ke terlebih dahulu!", "warning");
+    }
+
+    Swal.fire({
+      title: "Memuat List Transaksi...",
+      allowOutsideClick: false,
+      didOpen: () => Swal.showLoading(),
+    });
+
+    const res = await ambilSemuaBaris<TransaksiListRow>((from, to) =>
+      supabase
+        .from("transaksi")
+        .select("*")
+        .gte("tanggal", dari)
+        .lte("tanggal", ke)
+        .order("tanggal", { ascending: true })
+        .order("nama", { ascending: true })
+        .order("tipe", { ascending: true })
+        .order("nominal", { ascending: true })
+        .range(from, to)
+    );
+
+    Swal.close();
+
+    if (res.error) {
+      return Swal.fire("Error Memuat List Transaksi", res.error.message, "error");
+    }
+
+    setListTransaksiRows(res.data);
+    setListFilterDari(dari);
+    setListFilterKe(ke);
+    if (!pertahankanFilterInline) {
+      setListFilterTipe("SEMUA");
+      setListFilterCari("");
+    }
+    setReportType("LIST_TRANSAKSI");
+    setReportPeriod(`${dari} s/d ${ke}`);
+    setActiveView("reportResult");
+  };
+
+  const bukaModalEditTransaksi = (row: TransaksiListRow) => {
+    if (!isAdmin) return;
+    setEditingTransaksi(row);
+    setEditTanggal(row.tanggal || "");
+    setEditNama(row.nama || "");
+    setEditTipe(row.tipe || "");
+    setEditNominal(
+      row.nominal !== undefined && row.nominal !== null
+        ? Number(row.nominal).toLocaleString("id-ID")
+        : ""
+    );
+    setEditSumberDana(row.sumber_dana || "");
+    setEditKeterangan(row.keterangan || "");
+    setShowEditTransaksiModal(true);
+  };
+
+  const tutupModalEditTransaksi = () => {
+    if (isSavingEdit) return;
+    setShowEditTransaksiModal(false);
+    setEditingTransaksi(null);
+  };
+
+  /** Menargetkan 1 baris transaksi secara aman (prioritas id, lalu fallback kolom unik). */
+  const eksekusiMutasiBarisTransaksi = async (
+    mode: "UPDATE" | "DELETE",
+    row: TransaksiListRow,
+    updatePayload?: Record<string, string | number | null>
+  ): Promise<{ data: TransaksiListRow[] | null; error: { message: string; code?: string } | null }> => {
+    const bangunQuery = () => {
+      const base =
+        mode === "UPDATE"
+          ? supabase.from("transaksi").update(updatePayload!)
+          : supabase.from("transaksi").delete();
+
+      if (row.id !== undefined && row.id !== null) {
+        return base.eq("id", row.id).select();
+      }
+      if (row.created_at !== undefined && row.created_at !== null) {
+        return base
+          .eq("created_at", row.created_at)
+          .eq("tanggal", row.tanggal)
+          .eq("nama", row.nama)
+          .select();
+      }
+      let q = base
+        .eq("tanggal", row.tanggal)
+        .eq("nama", row.nama)
+        .eq("tipe", row.tipe)
+        .eq("nominal", row.nominal);
+      q =
+        row.keterangan !== undefined && row.keterangan !== null
+          ? q.eq("keterangan", row.keterangan)
+          : q.is("keterangan", null);
+      return q.select();
+    };
+
+    const res = await bangunQuery();
+    if (
+      mode === "UPDATE" &&
+      updatePayload &&
+      res.error &&
+      res.error.code === "23502" &&
+      res.error.message?.includes("sumber_dana")
+    ) {
+      return eksekusiMutasiBarisTransaksi("UPDATE", row, {
+        ...updatePayload,
+        sumber_dana: "-",
+      });
+    }
+    return {
+      data: (res.data as TransaksiListRow[] | null) || null,
+      error: res.error,
+    };
+  };
+
+  const simpanEditTransaksi = async () => {
+    if (!isAdmin || !editingTransaksi) return;
+
+    const nomAngka = Number(editNominal.replace(/[^0-9]/g, ""));
+    if (!editTanggal || !editNama || !editTipe || !editNominal || nomAngka <= 0) {
+      return Swal.fire({
+        icon: "warning",
+        title: "Data Belum Lengkap",
+        text: "Tanggal, Nama Pegawai, Tipe Transaksi, dan Nominal (> 0) wajib diisi!",
+      });
+    }
+
+    setIsSavingEdit(true);
+    const payloadUpdate = {
+      tanggal: editTanggal,
+      nama: editNama,
+      tipe: editTipe,
+      nominal: nomAngka,
+      sumber_dana: editSumberDana.trim() || null,
+      keterangan: editKeterangan.trim() || `Pengambilan ${editTipe.toLowerCase()} a.n ${editNama}`,
+    };
+
+    const { data, error } = await eksekusiMutasiBarisTransaksi(
+      "UPDATE",
+      editingTransaksi,
+      payloadUpdate
+    );
+    setIsSavingEdit(false);
+
+    if (error) {
+      return Swal.fire("Gagal Update Supabase", error.message, "error");
+    }
+    if (!data || data.length === 0) {
+      return Swal.fire(
+        "Tidak Ada Perubahan",
+        "Baris transaksi tidak berubah di Supabase. Pastikan tabel transaksi memiliki kolom id dan izin UPDATE (RLS policy) aktif.",
+        "warning"
+      );
+    }
+
+    setShowEditTransaksiModal(false);
+    setEditingTransaksi(null);
+    await tarikDataListTransaksi(listFilterDari, listFilterKe, true);
+    Swal.fire({
+      icon: "success",
+      title: "Berhasil Diperbarui!",
+      text: "Data transaksi berhasil diperbarui di Supabase (Accurate tidak diubah).",
+      timer: 1800,
+      showConfirmButton: false,
+    });
+  };
+
+  const hapusTransaksiRow = async (row: TransaksiListRow) => {
+    if (!isAdmin) return;
+
+    const labelTipe = row.tipe === "Upah" ? "Pengambilan Gaji" : row.tipe;
+    const konfirmasi = await Swal.fire({
+      title: "Hapus Transaksi Ini?",
+      html: `<div style="text-align:left; font-size:0.92rem; line-height:1.5;">
+        • Tanggal: <b>${row.tanggal}</b><br/>
+        • Nama Pegawai: <b>${row.nama}</b><br/>
+        • Tipe: <b>${labelTipe}</b><br/>
+        • Nominal: <b>Rp ${Number(row.nominal).toLocaleString("id-ID")}</b><br/>
+        • No. Bukti Accurate: <b>${row.no_bukti || "-"}</b><br/><br/>
+        <div style="background:#fef2f2; border:1px solid #fca5a5; color:#991b1b; padding:8px 10px; border-radius:6px; font-size:0.84rem;">
+          Penghapusan ini <b>hanya menghapus data di Supabase</b> dan tidak otomatis menghapus transaksi di Accurate Online.
+        </div>
+      </div>`,
+      icon: "warning",
+      showCancelButton: true,
+      confirmButtonText: "Ya, Hapus dari Supabase",
+      cancelButtonText: "Batal",
+      confirmButtonColor: "#dc2626",
+    });
+
+    if (!konfirmasi.isConfirmed) return;
+
+    Swal.fire({
+      title: "Menghapus dari Supabase...",
+      allowOutsideClick: false,
+      didOpen: () => Swal.showLoading(),
+    });
+
+    const { data, error } = await eksekusiMutasiBarisTransaksi("DELETE", row);
+
+    if (error) {
+      return Swal.fire("Gagal Menghapus", error.message, "error");
+    }
+    if (!data || data.length === 0) {
+      return Swal.fire(
+        "Tidak Ada Data Terhapus",
+        "Baris transaksi tidak terhapus di Supabase. Pastikan tabel transaksi memiliki kolom id dan izin DELETE (RLS policy) aktif.",
+        "warning"
+      );
+    }
+
+    await tarikDataListTransaksi(listFilterDari, listFilterKe, true);
+    Swal.fire({
+      icon: "success",
+      title: "Terhapus!",
+      text: "Transaksi berhasil dihapus dari Supabase (Accurate tidak diubah).",
+      timer: 1800,
+      showConfirmButton: false,
+    });
   };
 
   // ---------------- LAPORAN HUTANG GAJI PER PEGAWAI ----------------
@@ -2375,6 +2644,530 @@ export default function Home() {
           </table>
         </div>
       </>
+    );
+  };
+
+  /** Merender tabel List Transaksi khusus administrator dengan tombol Edit & Hapus (Supabase saja). */
+  const renderListTransaksi = () => {
+    const keyword = listFilterCari.trim().toLowerCase();
+    const rowsTersaring = listTransaksiRows.filter((r) => {
+      if (listFilterTipe !== "SEMUA" && r.tipe !== listFilterTipe) return false;
+      if (keyword) {
+        const cocokNama = (r.nama || "").toLowerCase().includes(keyword);
+        const cocokKet = (r.keterangan || "").toLowerCase().includes(keyword);
+        const cocokBukti = (r.no_bukti || "").toLowerCase().includes(keyword);
+        const cocokSumber = (r.sumber_dana || "").toLowerCase().includes(keyword);
+        const cocokUser = (r.input_by || "").toLowerCase().includes(keyword);
+        if (!cocokNama && !cocokKet && !cocokBukti && !cocokSumber && !cocokUser) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const totalNominal = rowsTersaring.reduce(
+      (acc, r) => acc + (Number(r.nominal) || 0),
+      0
+    );
+
+    return (
+      <>
+        <div
+          style={{
+            backgroundColor: "#fffbeb",
+            border: "1px solid #fcd34d",
+            color: "#92400e",
+            padding: "9px 14px",
+            borderRadius: "6px",
+            fontSize: "0.85rem",
+            fontWeight: 600,
+            marginBottom: "14px",
+          }}
+        >
+          Khusus Administrator: Edit dan Hapus pada halaman ini hanya mengubah database Supabase dan tidak memperbarui data di Accurate Online secara otomatis.
+        </div>
+
+        {/* Bar Filter */}
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            gap: "12px",
+            alignItems: "flex-end",
+            backgroundColor: "#f8f9fa",
+            padding: "12px 14px",
+            borderRadius: "8px",
+            border: "1px solid #e5e7eb",
+            marginBottom: "14px",
+          }}
+        >
+          <div>
+            <label
+              style={{
+                display: "block",
+                fontSize: "0.78rem",
+                fontWeight: 700,
+                marginBottom: "4px",
+                color: "#333",
+              }}
+            >
+              Dari Tanggal
+            </label>
+            <input
+              type="date"
+              className="form-control"
+              style={{ padding: "6px 10px", fontSize: "0.88rem" }}
+              value={listFilterDari}
+              onChange={(e) => setListFilterDari(e.target.value)}
+            />
+          </div>
+          <div>
+            <label
+              style={{
+                display: "block",
+                fontSize: "0.78rem",
+                fontWeight: 700,
+                marginBottom: "4px",
+                color: "#333",
+              }}
+            >
+              Ke Tanggal
+            </label>
+            <input
+              type="date"
+              className="form-control"
+              style={{ padding: "6px 10px", fontSize: "0.88rem" }}
+              value={listFilterKe}
+              onChange={(e) => setListFilterKe(e.target.value)}
+            />
+          </div>
+          <button
+            type="button"
+            className="btn-kuning"
+            style={{
+              width: "auto",
+              padding: "8px 16px",
+              borderRadius: "5px",
+              border: "none",
+              fontWeight: 700,
+              fontSize: "0.86rem",
+              cursor: "pointer",
+              height: "36px",
+            }}
+            onClick={() => tarikDataListTransaksi(listFilterDari, listFilterKe, true)}
+          >
+            Tampilkan
+          </button>
+
+          <div style={{ flex: 1, minWidth: "200px" }}>
+            <label
+              style={{
+                display: "block",
+                fontSize: "0.78rem",
+                fontWeight: 700,
+                marginBottom: "4px",
+                color: "#333",
+              }}
+            >
+              Cari Pegawai / Keterangan / No. Bukti
+            </label>
+            <input
+              type="text"
+              className="form-control"
+              style={{ padding: "6px 10px", fontSize: "0.88rem", width: "100%" }}
+              placeholder="Ketik nama pegawai, keterangan, no bukti..."
+              value={listFilterCari}
+              onChange={(e) => setListFilterCari(e.target.value)}
+            />
+          </div>
+
+          <div>
+            <label
+              style={{
+                display: "block",
+                fontSize: "0.78rem",
+                fontWeight: 700,
+                marginBottom: "4px",
+                color: "#333",
+              }}
+            >
+              Filter Tipe
+            </label>
+            <select
+              className="form-control"
+              style={{ padding: "6px 10px", fontSize: "0.88rem", minWidth: "160px" }}
+              value={listFilterTipe}
+              onChange={(e) => setListFilterTipe(e.target.value)}
+            >
+              <option value="SEMUA">Semua Tipe</option>
+              <option value="Kasbon">Kasbon</option>
+              <option value="Uang Makan">Uang Makan</option>
+              <option value="Upah">Pengambilan Gaji</option>
+            </select>
+          </div>
+        </div>
+
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: "8px",
+            marginBottom: "8px",
+            fontSize: "0.88rem",
+            color: "#444",
+          }}
+        >
+          <span>
+            Menampilkan <strong>{rowsTersaring.length}</strong> dari{" "}
+            <strong>{listTransaksiRows.length}</strong> transaksi
+          </span>
+          <span>
+            Total Nominal: <strong style={{ color: "#b38600" }}>Rp {totalNominal.toLocaleString("id-ID")}</strong>
+          </span>
+        </div>
+
+        <div className="report-table-wrapper">
+          <table className="table-report">
+            <thead>
+              <tr>
+                <th style={{ width: "50px" }}>No</th>
+                <th style={{ width: "110px" }}>Tanggal</th>
+                <th style={{ textAlign: "left" }}>Nama Pegawai</th>
+                <th style={{ width: "135px" }}>Tipe</th>
+                <th>Nominal</th>
+                <th style={{ textAlign: "left" }}>Sumber Dana</th>
+                <th style={{ textAlign: "left" }}>Keterangan</th>
+                <th style={{ width: "120px" }}>No. Bukti</th>
+                <th style={{ width: "95px" }}>Input By</th>
+                <th style={{ width: "135px" }}>Aksi</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rowsTersaring.length === 0 ? (
+                <tr>
+                  <td colSpan={10} style={{ textAlign: "center", padding: "26px", color: "#777" }}>
+                    Tidak ada transaksi yang cocok pada rentang/filter ini.
+                  </td>
+                </tr>
+              ) : (
+                rowsTersaring.map((row, idx) => {
+                  const badge =
+                    row.tipe === "Uang Makan" || row.tipe === "Kasbon" || row.tipe === "Upah"
+                      ? BADGE_JENIS_MUTASI[row.tipe]
+                      : BADGE_JENIS_MUTASI.Kasbon;
+                  const labelTipe = row.tipe === "Upah" ? "Pengambilan Gaji" : row.tipe;
+
+                  return (
+                    <tr key={row.id ?? `${row.tanggal}-${row.nama}-${row.tipe}-${idx}`}>
+                      <td style={{ textAlign: "center", color: "#666" }}>{idx + 1}</td>
+                      <td style={{ textAlign: "center", whiteSpace: "nowrap", fontWeight: 500 }}>
+                        {row.tanggal}
+                      </td>
+                      <td style={{ textAlign: "left", fontWeight: 700 }}>{row.nama}</td>
+                      <td style={{ textAlign: "center" }}>
+                        <span
+                          style={{
+                            display: "inline-block",
+                            padding: "3px 9px",
+                            borderRadius: "12px",
+                            fontSize: "0.76rem",
+                            fontWeight: 700,
+                            backgroundColor: badge.bg,
+                            color: badge.color,
+                            border: `1px solid ${badge.border}`,
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {labelTipe}
+                        </span>
+                      </td>
+                      <td style={{ fontWeight: 700 }}>
+                        {(Number(row.nominal) || 0).toLocaleString("id-ID")}
+                      </td>
+                      <td style={{ textAlign: "left" }}>{row.sumber_dana?.trim() || "-"}</td>
+                      <td style={{ textAlign: "left", minWidth: "180px" }}>
+                        {row.keterangan?.trim() || "-"}
+                      </td>
+                      <td style={{ textAlign: "center", fontSize: "0.82rem", fontWeight: 600 }}>
+                        {row.no_bukti?.trim() || "-"}
+                      </td>
+                      <td style={{ textAlign: "center", fontSize: "0.82rem" }}>
+                        {row.input_by?.trim() || "-"}
+                      </td>
+                      <td style={{ textAlign: "center" }}>
+                        <div style={{ display: "inline-flex", gap: "6px" }}>
+                          <button
+                            type="button"
+                            className="btn-aksi-edit"
+                            onClick={() => bukaModalEditTransaksi(row)}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-aksi-hapus"
+                            onClick={() => hapusTransaksiRow(row)}
+                          >
+                            Hapus
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+            {rowsTersaring.length > 0 && (
+              <tfoot>
+                <tr>
+                  <td colSpan={4} style={{ textAlign: "left", fontWeight: "bold" }}>
+                    TOTAL ({rowsTersaring.length} TRANSAKSI)
+                  </td>
+                  <td style={{ color: "#b38600", fontWeight: 800 }}>
+                    {totalNominal.toLocaleString("id-ID")}
+                  </td>
+                  <td colSpan={5} />
+                </tr>
+              </tfoot>
+            )}
+          </table>
+        </div>
+      </>
+    );
+  };
+
+  /** Merender modal edit 1 baris transaksi (hanya update ke Supabase). */
+  const renderModalEditTransaksi = () => {
+    if (!editingTransaksi) return null;
+
+    const sumberDanaStandar = ["Kas Kasir 1", "Kas Kasir 2", "Kas Besar", "BCA 8688"];
+    const pegawaiOptions = daftarPegawai.includes(editNama) || !editNama
+      ? daftarPegawai
+      : [editNama, ...daftarPegawai];
+
+    return (
+      <div
+        style={{
+          position: "fixed",
+          inset: 0,
+          backgroundColor: "rgba(0, 0, 0, 0.58)",
+          display: "flex",
+          justifyContent: "center",
+          alignItems: "center",
+          zIndex: 1060,
+          padding: "16px",
+        }}
+        onClick={tutupModalEditTransaksi}
+      >
+        <div
+          style={{
+            backgroundColor: "#ffffff",
+            width: "100%",
+            maxWidth: "560px",
+            borderRadius: "10px",
+            borderTop: "6px solid #ffcc00",
+            padding: "24px 28px",
+            boxShadow: "0 18px 40px rgba(0,0,0,0.3)",
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              borderBottom: "2px dashed #e0e0e0",
+              paddingBottom: "12px",
+              marginBottom: "16px",
+            }}
+          >
+            <div>
+              <h3 style={{ margin: 0, fontSize: "1.2rem", fontWeight: 800, color: "#1a1a1a" }}>
+                Edit Transaksi (Supabase)
+              </h3>
+              <div style={{ fontSize: "0.82rem", color: "#666", marginTop: "3px" }}>
+                No. Bukti Accurate: <strong>{editingTransaksi.no_bukti || "-"}</strong>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={tutupModalEditTransaksi}
+              aria-label="Tutup modal edit"
+              style={{
+                background: "#f1f1f1",
+                border: "1px solid #d1d5db",
+                borderRadius: "6px",
+                width: "32px",
+                height: "32px",
+                fontSize: "1.2rem",
+                cursor: "pointer",
+                color: "#333",
+                lineHeight: 1,
+              }}
+            >
+              ×
+            </button>
+          </div>
+
+          <div
+            style={{
+              backgroundColor: "#fffbeb",
+              border: "1px solid #fcd34d",
+              color: "#92400e",
+              padding: "8px 12px",
+              borderRadius: "6px",
+              fontSize: "0.82rem",
+              fontWeight: 600,
+              marginBottom: "16px",
+            }}
+          >
+            Perubahan hanya disimpan ke Supabase dan tidak mengubah data di Accurate Online.
+          </div>
+
+          <div style={{ display: "grid", gap: "12px" }}>
+            <div style={{ display: "grid", gridTemplateColumns: "135px 1fr", alignItems: "center", gap: "10px" }}>
+              <label style={{ fontWeight: 600, color: "#333", fontSize: "0.9rem" }}>Tanggal</label>
+              <input
+                type="date"
+                className="form-control"
+                value={editTanggal}
+                onChange={(e) => setEditTanggal(e.target.value)}
+              />
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "135px 1fr", alignItems: "center", gap: "10px" }}>
+              <label style={{ fontWeight: 600, color: "#333", fontSize: "0.9rem" }}>Nama Pegawai</label>
+              <select
+                className="form-control"
+                value={editNama}
+                onChange={(e) => setEditNama(e.target.value)}
+              >
+                <option value="" disabled>
+                  -- Pilih Pegawai --
+                </option>
+                {pegawaiOptions.map((nama) => (
+                  <option key={nama} value={nama}>
+                    {nama}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "135px 1fr", alignItems: "center", gap: "10px" }}>
+              <label style={{ fontWeight: 600, color: "#333", fontSize: "0.9rem" }}>Tipe Transaksi</label>
+              <select
+                className="form-control"
+                value={editTipe}
+                onChange={(e) => setEditTipe(e.target.value)}
+              >
+                <option value="Kasbon">Kasbon</option>
+                <option value="Uang Makan">Uang Makan</option>
+                <option value="Upah">Pengambilan Gaji / Upah</option>
+              </select>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "135px 1fr", alignItems: "center", gap: "10px" }}>
+              <label style={{ fontWeight: 600, color: "#333", fontSize: "0.9rem" }}>Nominal</label>
+              <input
+                type="text"
+                className="form-control"
+                value={editNominal}
+                onChange={(e) => setEditNominal(formatAngkaRibuan(e.target.value))}
+                placeholder="0"
+              />
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "135px 1fr", alignItems: "center", gap: "10px" }}>
+              <label style={{ fontWeight: 600, color: "#333", fontSize: "0.9rem" }}>Sumber Dana</label>
+              <select
+                className="form-control"
+                value={editSumberDana}
+                onChange={(e) => setEditSumberDana(e.target.value)}
+              >
+                <option value="">-- Kosong / Tidak Ada --</option>
+                {editSumberDana &&
+                  !sumberDanaStandar.includes(editSumberDana) && (
+                    <option value={editSumberDana}>{editSumberDana}</option>
+                  )}
+                {sumberDanaStandar.map((sd) => (
+                  <option key={sd} value={sd}>
+                    {sd}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "135px 1fr", alignItems: "start", gap: "10px" }}>
+              <label style={{ fontWeight: 600, color: "#333", fontSize: "0.9rem", paddingTop: "8px" }}>
+                Keterangan
+              </label>
+              <div>
+                <textarea
+                  className="form-control"
+                  style={{ width: "100%", minHeight: "74px" }}
+                  value={editKeterangan}
+                  onChange={(e) => setEditKeterangan(e.target.value)}
+                />
+                {editNama && editTipe && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditKeterangan(
+                        `Pengambilan ${editTipe.toLowerCase()} a.n ${editNama}`
+                      )
+                    }
+                    style={{
+                      marginTop: "5px",
+                      background: "none",
+                      border: "none",
+                      color: "#b38600",
+                      fontSize: "0.8rem",
+                      fontWeight: 700,
+                      cursor: "pointer",
+                      textDecoration: "underline",
+                      padding: 0,
+                    }}
+                  >
+                    Isi keterangan otomatis sesuai nama & tipe
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "flex-end",
+              gap: "10px",
+              marginTop: "20px",
+              paddingTop: "14px",
+              borderTop: "1px solid #e5e7eb",
+            }}
+          >
+            <button
+              type="button"
+              className="btn btn-outline"
+              style={{ padding: "8px 20px", fontSize: "0.9rem" }}
+              onClick={tutupModalEditTransaksi}
+              disabled={isSavingEdit}
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              className="btn btn-kuning"
+              style={{ width: "auto", padding: "8px 24px", fontSize: "0.9rem" }}
+              onClick={simpanEditTransaksi}
+              disabled={isSavingEdit}
+            >
+              {isSavingEdit ? "Menyimpan..." : "Simpan Perubahan"}
+            </button>
+          </div>
+        </div>
+      </div>
     );
   };
 
@@ -3840,6 +4633,11 @@ export default function Home() {
             <button className="btn-report-menu" onClick={bukaFilterHutangGaji}>
               Hutang Gaji per Pegawai
             </button>
+            {isAdmin && (
+              <button className="btn-report-menu" onClick={() => bukaFilterTanggal("LIST")}>
+                List Transaksi
+              </button>
+            )}
             <button
               className="btn btn-outline"
               onClick={() => setActiveView("form")}
@@ -3883,6 +4681,8 @@ export default function Home() {
                 ? "Rekap Transaksi"
                 : reportType === "DETAIL"
                 ? "Rekap Detail Transaksi"
+                : reportType === "LIST_TRANSAKSI"
+                ? "List Transaksi"
                 : "Laporan Hutang Gaji per Pegawai"}
             </h2>
           </div>
@@ -3891,12 +4691,17 @@ export default function Home() {
             ? renderTabelRekap()
             : reportType === "DETAIL"
             ? renderTabelDetail()
+            : reportType === "LIST_TRANSAKSI" && isAdmin
+            ? renderListTransaksi()
             : renderTabelHutangGaji()}
         </div>
       )}
 
       {/* ---------------- MODAL DETAIL HUTANG GAJI PER PEGAWAI (IKON MATA) ---------------- */}
       {showDetailHutangModal && detailHutangRow && renderModalDetailHutangPegawai()}
+
+      {/* ---------------- MODAL EDIT TRANSAKSI (KHUSUS ADMIN, SUPABASE SAJA) ---------------- */}
+      {isAdmin && showEditTransaksiModal && editingTransaksi && renderModalEditTransaksi()}
     </>
   );
 }

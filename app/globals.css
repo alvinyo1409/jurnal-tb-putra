@@ -497,3 +497,35 @@
             border-color: #ffcc00;
             color: #ffcc00;
         }
+
+        .btn-aksi-edit, .btn-aksi-hapus {
+            padding: 5px 10px;
+            border-radius: 5px;
+            font-size: 0.78rem;
+            font-weight: 700;
+            cursor: pointer;
+            transition: all 0.15s ease;
+            white-space: nowrap;
+        }
+
+        .btn-aksi-edit {
+            background-color: #ffcc00;
+            border: 1px solid #d9ab00;
+            color: #1a1a1a;
+        }
+
+        .btn-aksi-edit:hover {
+            background-color: #e6b800;
+        }
+
+        .btn-aksi-hapus {
+            background-color: #fef2f2;
+            border: 1px solid #fca5a5;
+            color: #dc2626;
+        }
+
+        .btn-aksi-hapus:hover {
+            background-color: #dc2626;
+            border-color: #dc2626;
+            color: #ffffff;
+        }
